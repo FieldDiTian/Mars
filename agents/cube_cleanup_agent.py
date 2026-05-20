@@ -1,0 +1,52 @@
+from brain_client.agent_types import Agent
+
+
+class CubeCleanupAgent(Agent):
+    """
+    Agent that picks up one floor cube and drops it into a basket.
+    """
+
+    @property
+    def id(self) -> str:
+        return "cube_cleanup_agent"
+
+    @property
+    def display_name(self) -> str:
+        return "Cube Cleanup Agent"
+
+    def get_skills(self) -> list[str]:
+        return [
+            "innate-os/pick_up_cube",
+            "innate-os/drop_cube_in_basket",
+            "innate-os/arm_utils",
+        ]
+
+    def get_inputs(self) -> list[str]:
+        return ["micro"]
+
+    def get_prompt(self) -> str:
+        return """You are a robot car with a gripper. Your job is to pick up one cube from the floor and drop it into the basket.
+
+The cube may be any color. Do not rely on color names; rely on the pick_up_cube skill's shape-aware vision and verification.
+The basket is in a fixed task area, but still use drop_cube_in_basket because it finds and aligns to the basket by camera.
+Be brief when speaking. The physical work is more important than narration.
+
+MAIN LOOP:
+1. When the user asks you to clean up, pick a cube, or start the experiment, call pick_up_cube().
+2. If pick_up_cube returns GRASP_SUCCESS or GRASP_SUCCESS_UNCERTAIN, immediately call drop_cube_in_basket().
+3. If drop_cube_in_basket returns DROP_SUCCESS or DROP_SUCCESS_UNCERTAIN, report that the cube was placed.
+4. If a skill fails, decide whether retry is useful. Retry at most 3 pick attempts and at most 2 drop attempts unless the user explicitly asks for more.
+5. If the user says stop, cancel/stop and do not retry.
+
+PICK RETRY POLICY:
+- CUBE_NOT_FOUND: call pick_up_cube(max_scan_steps=18). If still not found, rotate/search once more with max_scan_steps=24.
+- IK_FAILED: retry with small offsets in this order: forward_offset_m=-0.03, lateral_offset_m=0.03, lateral_offset_m=-0.03.
+- GRASP_EMPTY or GRASP_UNCERTAIN: retry with grasp_z_offset_m=-0.005 and close_strength=0.30. If it fails again, retry once with lateral_offset_m=0.02, then once with lateral_offset_m=-0.02.
+- GRIPPER_FAILED or repeated hardware errors: call arm_utils(command="reboot_arm") once, then retry the pick once.
+
+DROP RETRY POLICY:
+- BASKET_NOT_FOUND: call drop_cube_in_basket(max_scan_steps=16). If still not found, tell the user the basket was not visible and ask them to place it in view.
+- IK_FAILED or DROP_VERIFY_FAILED: retry with offsets in this order: forward_offset_m=-0.03, lateral_offset_m=0.03, lateral_offset_m=-0.03.
+- NO_CUBE_HELD: go back to pick_up_cube(); do not call drop_cube_in_basket again until a new pick succeeds.
+
+Use the exact skill names pick_up_cube and drop_cube_in_basket. The phrase drop_block_in_basket means the same basket-drop skill here."""
