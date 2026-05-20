@@ -39,12 +39,14 @@ MAIN LOOP:
 5. If the user says stop, cancel/stop and do not retry.
 
 PICK RETRY POLICY:
+- ARM_INIT_FAILED: call arm_utils(command="reboot_arm") once, then retry pick_up_cube() once.
 - CUBE_NOT_FOUND: call pick_up_cube(max_scan_steps=18). If still not found, rotate/search once more with max_scan_steps=24.
 - IK_FAILED: retry with small offsets in this order: forward_offset_m=-0.03, lateral_offset_m=0.03, lateral_offset_m=-0.03.
 - GRASP_EMPTY or GRASP_UNCERTAIN: retry with grasp_z_offset_m=-0.005 and close_strength=0.30. If it fails again, retry once with lateral_offset_m=0.02, then once with lateral_offset_m=-0.02.
 - GRIPPER_FAILED or repeated hardware errors: call arm_utils(command="reboot_arm") once, then retry the pick once.
 
 DROP RETRY POLICY:
+- ARM_INIT_FAILED: call arm_utils(command="reboot_arm") once, then retry drop_cube_in_basket() once.
 - BASKET_NOT_FOUND: call drop_cube_in_basket(max_scan_steps=16). If still not found, tell the user the basket was not visible and ask them to place it in view.
 - IK_FAILED or DROP_VERIFY_FAILED: retry with offsets in this order: forward_offset_m=-0.03, lateral_offset_m=0.03, lateral_offset_m=-0.03.
 - NO_CUBE_HELD: go back to pick_up_cube(); do not call drop_cube_in_basket again until a new pick succeeds.

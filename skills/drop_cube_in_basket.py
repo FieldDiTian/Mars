@@ -40,6 +40,10 @@ class DropCubeInBasket(Skill):
     SAFE_Z = 0.22
     MIN_RELEASE_Z = 0.105
     MAX_RELEASE_Z = 0.18
+    CARRY_CLEARANCE_Z = 0.22
+    CARRY_X = 0.12
+    CARRY_Y = 0.10
+    CARRY_Z = 0.22
 
     def __init__(self, logger):
         super().__init__(logger)
@@ -53,9 +57,10 @@ class DropCubeInBasket(Skill):
         return (
             "Use after pick_up_cube succeeds to put the held cube into a basket. "
             "The basket may be in a fixed area, but this skill still finds it with "
-            "the camera, aligns the base, moves the arm above the basket, lowers a "
-            "little, opens the gripper, waits for the cube to fall, lifts the arm, "
-            "and checks that the cube is no longer in the gripper. Retry parameters: "
+            "the camera. It first lifts the held cube into a high carry pose, then "
+            "aligns the base, moves the arm above the basket, lowers a little, opens "
+            "the gripper, waits for the cube to fall, lifts the arm, and checks that "
+            "the cube is no longer in the gripper. Retry parameters: "
             "forward_offset_m and lateral_offset_m shift the drop point; "
             "basket_height_m tunes the release height; max_scan_steps controls search."
         )
@@ -93,20 +98,24 @@ class DropCubeInBasket(Skill):
         if require_grasp:
             held, clear_empty, detail = self._holding_state()
             if clear_empty and not held:
-                return f"NO_CUBE_HELD: 夹爪里没有方块 ({detail})", SkillResult.FAILURE
+                return f"NO_CUBE_HELD: No cube is held in the gripper ({detail})", SkillResult.FAILURE
+
+        self._feedback("Move arm to carry pose")
+        if not self._prepare_arm_for_basket_search():
+            return "ARM_INIT_FAILED: Could not move arm to carry pose", SkillResult.FAILURE
 
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.6)
 
-        self._feedback("寻找篮子")
+        self._feedback("Find basket")
         detection = self._find_and_align_basket(max_scan_steps=max(1, int(max_scan_steps)))
         if self._cancelled:
             return "Drop cube cancelled", SkillResult.CANCELLED
         if detection is None:
-            return "BASKET_NOT_FOUND: 未检测到篮子", SkillResult.FAILURE
+            return "BASKET_NOT_FOUND: No basket detected", SkillResult.FAILURE
 
         annotated = annotate_detection(self.main_image, detection)
-        self._feedback(f"检测到篮子: {detection.as_dict()}", annotated)
+        self._feedback(f"Basket detected: {detection.as_dict()}", annotated)
 
         x, y, release_z = self._estimate_drop_pose(
             detection=detection,
@@ -118,9 +127,9 @@ class DropCubeInBasket(Skill):
         self.logger.info(f"[DropCubeInBasket] estimated pose x={x:.3f}, y={y:.3f}, release_z={release_z:.3f}")
 
         if not self._pose_is_reachable(x, y, above_z) or not self._pose_is_reachable(x, y, release_z):
-            return f"IK_FAILED: 篮子估计位置不可达 x={x:.3f}, y={y:.3f}, z={release_z:.3f}", SkillResult.FAILURE
+            return f"IK_FAILED: Estimated basket pose is unreachable x={x:.3f}, y={y:.3f}, z={release_z:.3f}", SkillResult.FAILURE
 
-        self._feedback("移动机械臂到篮子上方")
+        self._feedback("Move arm above basket")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -131,9 +140,9 @@ class DropCubeInBasket(Skill):
             duration=2.0,
             blocking=True,
         ):
-            return "MOVE_FAILED: 无法移动到篮子上方", SkillResult.FAILURE
+            return "MOVE_FAILED: Could not move above basket", SkillResult.FAILURE
 
-        self._feedback("降低一点")
+        self._feedback("Lower slightly")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -144,9 +153,9 @@ class DropCubeInBasket(Skill):
             duration=1.0,
             blocking=True,
         ):
-            return "MOVE_FAILED: 降低到释放高度失败", SkillResult.FAILURE
+            return "MOVE_FAILED: Could not lower to release height", SkillResult.FAILURE
 
-        self._feedback("打开夹爪")
+        self._feedback("Open gripper")
         opened = self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.7, blocking=True)
         if not opened:
             opened = self.manipulation.move_to_cartesian_pose(
@@ -161,12 +170,12 @@ class DropCubeInBasket(Skill):
                 gripper_position=self.GRIPPER_OPEN_POSITION,
             )
         if not opened:
-            return "GRIPPER_FAILED: 打开夹爪失败", SkillResult.FAILURE
+            return "GRIPPER_FAILED: Gripper open failed", SkillResult.FAILURE
 
-        self._feedback("等待方块掉落")
+        self._feedback("Wait for cube to drop")
         time.sleep(0.9)
 
-        self._feedback("机械臂抬起")
+        self._feedback("Lift arm")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -178,17 +187,17 @@ class DropCubeInBasket(Skill):
             blocking=True,
             gripper_position=self.GRIPPER_OPEN_POSITION,
         ):
-            return "MOVE_FAILED: 释放后抬起失败", SkillResult.FAILURE
+            return "MOVE_FAILED: Lift after release failed", SkillResult.FAILURE
 
-        self._feedback("拍照检查方块是否不在夹爪/是否在篮子区域")
+        self._feedback("Check whether cube left gripper and is in basket area")
         verified, clear_still_held, detail = self._verify_drop()
         if verified:
-            return f"DROP_SUCCESS: 方块已释放到篮子区域 ({detail})", SkillResult.SUCCESS
+            return f"DROP_SUCCESS: Cube released into basket area ({detail})", SkillResult.SUCCESS
         if clear_still_held:
-            return f"DROP_VERIFY_FAILED: 方块可能仍在夹爪里 ({detail})", SkillResult.FAILURE
+            return f"DROP_VERIFY_FAILED: Cube may still be in gripper ({detail})", SkillResult.FAILURE
         if strict_verification:
-            return f"DROP_UNCERTAIN: 无法确认方块是否在篮子里 ({detail})", SkillResult.FAILURE
-        return f"DROP_SUCCESS_UNCERTAIN: 已打开夹爪并完成投放动作，但视觉确认不确定 ({detail})", SkillResult.SUCCESS
+            return f"DROP_UNCERTAIN: Could not verify cube in basket ({detail})", SkillResult.FAILURE
+        return f"DROP_SUCCESS_UNCERTAIN: Gripper opened and drop motion completed, but visual verification is uncertain ({detail})", SkillResult.SUCCESS
 
     def cancel(self):
         self._cancelled = True
@@ -210,7 +219,7 @@ class DropCubeInBasket(Skill):
         while scans < max_scan_steps and not self._cancelled:
             detection = detect_basket(self.main_image)
             if detection is None or detection.confidence < 0.34:
-                self._feedback(f"寻找篮子: 第 {scans + 1}/{max_scan_steps} 个方向")
+                self._feedback(f"Find basket: scan direction {scans + 1}/{max_scan_steps}")
                 if not self.mobility.rotate(self.SEARCH_ROTATION_RAD):
                     self._turn_base(angular_z=0.35, duration=0.75)
                 scans += 1
@@ -224,12 +233,12 @@ class DropCubeInBasket(Skill):
 
             if not centered:
                 angle = -max(-self.MAX_ROTATE_STEP_RAD, min(self.MAX_ROTATE_STEP_RAD, detection.x_error * self.ROTATE_GAIN_RAD))
-                self._feedback(f"调整车身对准篮子: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
+                self._feedback(f"Align base to basket: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
                 if not self.mobility.rotate(angle):
                     self._turn_base(angular_z=0.35 if angle > 0 else -0.35, duration=min(0.8, abs(angle) / 0.35 + 0.15))
                 time.sleep(0.35)
             elif not close_enough:
-                self._feedback("向篮子靠近一点")
+                self._feedback("Move closer to basket")
                 self._drive_forward(duration=0.55, speed=0.08)
                 time.sleep(0.35)
 
@@ -309,6 +318,69 @@ class DropCubeInBasket(Skill):
         held_by_effort = effort is not None and effort >= 8.0
         detail = f"gripper_position={position}, gripper_effort={effort}"
         return held_by_position or held_by_effort, clear_empty and not held_by_effort, detail
+
+    def _prepare_arm_for_basket_search(self) -> bool:
+        """Move a random post-pick arm pose into a stable carry pose without opening the gripper."""
+        try:
+            self.manipulation.torque_on()
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] torque_on failed during carry init: {exc}")
+
+        gripper_position = self._current_gripper_position()
+        lifted = self._lift_current_pose_to_clearance(gripper_position=gripper_position)
+        carried = self.manipulation.move_to_cartesian_pose(
+            x=self.CARRY_X,
+            y=self.CARRY_Y,
+            z=self.CARRY_Z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=1.8,
+            blocking=True,
+            gripper_position=gripper_position,
+        )
+        if carried:
+            time.sleep(0.4)
+            return True
+        return lifted and carried
+
+    def _lift_current_pose_to_clearance(self, gripper_position: float | None) -> bool:
+        ee = self.manipulation.get_current_end_effector_pose()
+        if ee is None:
+            self.logger.warning("[DropCubeInBasket] No current EE pose during carry init; skipping vertical lift")
+            return True
+
+        current = ee.get("position", {})
+        cur_z = float(current.get("z", 0.0))
+        if cur_z >= self.CARRY_CLEARANCE_Z:
+            return True
+
+        rpy = self.manipulation.get_current_orientation_rpy() or {}
+        success = self.manipulation.move_to_cartesian_pose(
+            x=float(current.get("x", self.CARRY_X)),
+            y=float(current.get("y", self.CARRY_Y)),
+            z=self.CARRY_CLEARANCE_Z,
+            roll=float(rpy.get("roll", self.ROLL)),
+            pitch=float(rpy.get("pitch", self.PITCH_DOWN)),
+            yaw=float(rpy.get("yaw", self.YAW_CENTER)),
+            duration=1.5,
+            blocking=True,
+            gripper_position=gripper_position,
+        )
+        if not success:
+            self.logger.warning("[DropCubeInBasket] Failed to lift current pose to clearance during carry init")
+        return success
+
+    def _current_gripper_position(self) -> float | None:
+        try:
+            self.manipulation.spin_node_to_refresh_topics(count=10, timeout_sec=0.01)
+        except Exception:
+            pass
+
+        arm_state = getattr(self.manipulation, "_arm_state", None)
+        if arm_state is None or not getattr(arm_state, "position", None) or len(arm_state.position) < 6:
+            return None
+        return float(arm_state.position[5])
 
     def _drive_forward(self, duration: float, speed: float):
         self.mobility.send_cmd_vel(linear_x=speed, angular_z=0.0)

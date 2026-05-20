@@ -27,10 +27,17 @@ class PickUpCube(Skill):
     ROLL = 0.0
     PITCH_DOWN = 1.45
     YAW_CENTER = 0.0
+    PITCH_STOW = 0.0
+    YAW_STOW = 1.57
 
     GRIPPER_OPEN = 0.85
     DEFAULT_CLOSE_STRENGTH = 0.24
 
+    START_CLEARANCE_Z = 0.22
+    START_STOW_X = 0.05
+    START_STOW_Y = 0.08
+    START_STOW_HIGH_Z = 0.24
+    START_STOW_Z = 0.11
     PRE_GRASP_Z = 0.125
     LIFT_Z = 0.155
     MIN_GRASP_Z = 0.023
@@ -54,8 +61,9 @@ class PickUpCube(Skill):
     def guidelines(self):
         return (
             "Use to find and pick up one cube or cube-shaped block from the floor. "
-            "The cube may be any color. The skill scans by moving the base/head, "
-            "aligns to the cube, checks IK, grasps, lifts, and returns failure only "
+            "The cube may be any color. The skill first opens and moves the arm to "
+            "a known safe search pose, then scans by moving the base/head, aligns "
+            "to the cube, checks IK, grasps, lifts, and returns failure only "
             "when the cube cannot be found, IK is unreachable, motion fails, or the "
             "post-grasp check clearly shows an empty gripper. Retry parameters: "
             "forward_offset_m shifts the grasp forward/back, lateral_offset_m shifts "
@@ -98,22 +106,25 @@ class PickUpCube(Skill):
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
 
-        self._feedback("低头看方块")
+        self._feedback("Move arm to initial search pose")
+        if not self._prepare_arm_for_search():
+            return "ARM_INIT_FAILED: Could not move arm to initial search pose", SkillResult.FAILURE
+
+        self._feedback("Tilt head down to look for cube")
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.8)
-        self._safe_open_gripper()
 
-        self._feedback("检测方块")
+        self._feedback("Detect cube")
         detection = self._find_and_align_cube(max_scan_steps=max(1, int(max_scan_steps)))
         if self._cancelled:
             return "Pick up cube cancelled", SkillResult.CANCELLED
         if detection is None:
-            return "CUBE_NOT_FOUND: 未检测到方块", SkillResult.FAILURE
+            return "CUBE_NOT_FOUND: No cube detected", SkillResult.FAILURE
 
         annotated = annotate_detection(self.main_image, detection)
-        self._feedback(f"检测到方块: {detection.as_dict()}", annotated)
+        self._feedback(f"Cube detected: {detection.as_dict()}", annotated)
 
-        self._feedback("估计方块位置")
+        self._feedback("Estimate cube position")
         x, y, grasp_z = self._estimate_grasp_pose(
             detection=detection,
             cube_size_m=cube_size_m,
@@ -123,11 +134,11 @@ class PickUpCube(Skill):
         )
         self.logger.info(f"[PickUpCube] estimated pose x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}")
 
-        self._feedback("IK 检查")
+        self._feedback("Check IK")
         if not self._pose_is_reachable(x, y, self.PRE_GRASP_Z) or not self._pose_is_reachable(x, y, grasp_z):
-            return f"IK_FAILED: 方块估计位置不可达 x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}", SkillResult.FAILURE
+            return f"IK_FAILED: Estimated cube pose is unreachable x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}", SkillResult.FAILURE
 
-        self._feedback("移动到 pre-grasp pose")
+        self._feedback("Move to pre-grasp pose")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -139,9 +150,9 @@ class PickUpCube(Skill):
             blocking=True,
             gripper_position=self.GRIPPER_OPEN,
         ):
-            return "MOVE_FAILED: 无法移动到 pre-grasp pose", SkillResult.FAILURE
+            return "MOVE_FAILED: Could not move to pre-grasp pose", SkillResult.FAILURE
 
-        self._feedback("下探")
+        self._feedback("Descend")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -153,9 +164,9 @@ class PickUpCube(Skill):
             blocking=True,
             gripper_position=self.GRIPPER_OPEN,
         ):
-            return "MOVE_FAILED: 下探失败", SkillResult.FAILURE
+            return "MOVE_FAILED: Descent failed", SkillResult.FAILURE
 
-        self._feedback("闭合夹爪")
+        self._feedback("Close gripper")
         closed = self.manipulation.close_gripper(strength=close_strength, duration=0.8, blocking=True)
         if not closed:
             closed = self.manipulation.move_to_cartesian_pose(
@@ -170,10 +181,10 @@ class PickUpCube(Skill):
                 gripper_position=-abs(close_strength),
             )
         if not closed:
-            return "GRIPPER_FAILED: 夹爪闭合失败", SkillResult.FAILURE
+            return "GRIPPER_FAILED: Gripper close failed", SkillResult.FAILURE
         time.sleep(0.4)
 
-        self._feedback("抬起")
+        self._feedback("Lift")
         if not self.manipulation.move_to_cartesian_pose(
             x=x,
             y=y,
@@ -185,17 +196,17 @@ class PickUpCube(Skill):
             blocking=True,
             gripper_position=-abs(close_strength),
         ):
-            return "MOVE_FAILED: 抬起失败", SkillResult.FAILURE
+            return "MOVE_FAILED: Lift failed", SkillResult.FAILURE
 
-        self._feedback("验证是否抓到")
+        self._feedback("Verify grasp")
         verified, clear_empty, detail = self._verify_grasp(close_strength=close_strength)
         if verified:
-            return f"GRASP_SUCCESS: 已抓到方块 ({detail})", SkillResult.SUCCESS
+            return f"GRASP_SUCCESS: Cube grasped ({detail})", SkillResult.SUCCESS
         if clear_empty:
-            return f"GRASP_EMPTY: 未抓到方块 ({detail})", SkillResult.FAILURE
+            return f"GRASP_EMPTY: Cube was not grasped ({detail})", SkillResult.FAILURE
         if strict_verification:
-            return f"GRASP_UNCERTAIN: 无法确认是否抓到 ({detail})", SkillResult.FAILURE
-        return f"GRASP_SUCCESS_UNCERTAIN: 抓取动作完成，但验证不确定 ({detail})", SkillResult.SUCCESS
+            return f"GRASP_UNCERTAIN: Could not verify grasp ({detail})", SkillResult.FAILURE
+        return f"GRASP_SUCCESS_UNCERTAIN: Grasp motion completed, but verification is uncertain ({detail})", SkillResult.SUCCESS
 
     def cancel(self):
         self._cancelled = True
@@ -217,7 +228,7 @@ class PickUpCube(Skill):
         while scans < max_scan_steps and not self._cancelled:
             detection = detect_cube(self.main_image)
             if detection is None or detection.confidence < 0.35:
-                self._feedback(f"检测方块: 第 {scans + 1}/{max_scan_steps} 个方向")
+                self._feedback(f"Detect cube: scan direction {scans + 1}/{max_scan_steps}")
                 if not self.mobility.rotate(self.SEARCH_ROTATION_RAD):
                     self.logger.warning("[PickUpCube] rotate search failed; trying velocity spin")
                     self._turn_base(angular_z=0.35, duration=0.7)
@@ -232,12 +243,12 @@ class PickUpCube(Skill):
 
             if not centered:
                 angle = -max(-self.MAX_ROTATE_STEP_RAD, min(self.MAX_ROTATE_STEP_RAD, detection.x_error * self.ROTATE_GAIN_RAD))
-                self._feedback(f"调整车身对准方块: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
+                self._feedback(f"Align base to cube: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
                 if not self.mobility.rotate(angle):
                     self._turn_base(angular_z=0.35 if angle > 0 else -0.35, duration=min(0.8, abs(angle) / 0.35 + 0.15))
                 time.sleep(0.35)
             elif not close_enough:
-                self._feedback("向方块靠近一点")
+                self._feedback("Move closer to cube")
                 self._drive_forward(duration=0.55, speed=0.08)
                 time.sleep(0.35)
 
@@ -326,6 +337,85 @@ class PickUpCube(Skill):
                 self.logger.warning("[PickUpCube] open_gripper returned false; continuing with pose gripper_position")
         except Exception as exc:
             self.logger.warning(f"[PickUpCube] open_gripper failed: {exc}")
+
+    def _prepare_arm_for_search(self) -> bool:
+        """Open and park the arm so a random previous pose cannot block the search."""
+        try:
+            self.manipulation.torque_on()
+        except Exception as exc:
+            self.logger.warning(f"[PickUpCube] torque_on failed during arm init: {exc}")
+
+        self._safe_open_gripper()
+
+        lifted = self._lift_current_pose_to_clearance()
+        stowed = self._move_to_search_stow_pose()
+        if stowed:
+            time.sleep(0.4)
+            return True
+
+        self.logger.warning("[PickUpCube] Cartesian stow failed; trying joint home fallback")
+        if self.manipulation.move_to_joint_positions(
+            joint_positions=[0.0, 0.0, 0.0, 0.0, 0.0, self.GRIPPER_OPEN],
+            duration=3.0,
+            blocking=True,
+        ):
+            time.sleep(0.4)
+            return True
+
+        return lifted and stowed
+
+    def _lift_current_pose_to_clearance(self) -> bool:
+        ee = self.manipulation.get_current_end_effector_pose()
+        if ee is None:
+            self.logger.warning("[PickUpCube] No current EE pose during arm init; skipping vertical lift")
+            return True
+
+        current = ee.get("position", {})
+        cur_z = float(current.get("z", 0.0))
+        if cur_z >= self.START_CLEARANCE_Z:
+            return True
+
+        rpy = self.manipulation.get_current_orientation_rpy() or {}
+        success = self.manipulation.move_to_cartesian_pose(
+            x=float(current.get("x", self.START_STOW_X)),
+            y=float(current.get("y", self.START_STOW_Y)),
+            z=self.START_CLEARANCE_Z,
+            roll=float(rpy.get("roll", self.ROLL)),
+            pitch=float(rpy.get("pitch", self.PITCH_STOW)),
+            yaw=float(rpy.get("yaw", self.YAW_STOW)),
+            duration=1.8,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN,
+        )
+        if not success:
+            self.logger.warning("[PickUpCube] Failed to lift current pose to clearance during arm init")
+        return success
+
+    def _move_to_search_stow_pose(self) -> bool:
+        if not self.manipulation.move_to_cartesian_pose(
+            x=self.START_STOW_X,
+            y=self.START_STOW_Y,
+            z=self.START_STOW_HIGH_Z,
+            roll=self.ROLL,
+            pitch=self.PITCH_STOW,
+            yaw=self.YAW_STOW,
+            duration=1.8,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN,
+        ):
+            return False
+
+        return self.manipulation.move_to_cartesian_pose(
+            x=self.START_STOW_X,
+            y=self.START_STOW_Y,
+            z=self.START_STOW_Z,
+            roll=self.ROLL,
+            pitch=self.PITCH_STOW,
+            yaw=self.YAW_STOW,
+            duration=1.0,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN,
+        )
 
     def _drive_forward(self, duration: float, speed: float):
         self.mobility.send_cmd_vel(linear_x=speed, angular_z=0.0)
