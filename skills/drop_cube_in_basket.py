@@ -44,7 +44,7 @@ class DropCubeInBasket(Skill):
     ROTATE_GAIN_RAD = 0.90
     MAX_ROTATE_STEP_RAD = 0.32
     CENTER_TOLERANCE = 0.10
-    ARM_LATERAL_ACCEPT_TOLERANCE = 0.30
+    ARM_LATERAL_ACCEPT_TOLERANCE = 0.36
     NEAR_SIZE = 0.17
     NEAR_Y = 0.60
 
@@ -52,6 +52,29 @@ class DropCubeInBasket(Skill):
     MIN_RELEASE_Z = 0.105
     MAX_RELEASE_Z = 0.18
     CARRY_CLEARANCE_Z = 0.25
+    SURFACE_STRIP_Z = 0.045
+    RELEASE_WIGGLE_STEPS = (
+        (0.0, 0.045, 0.0, PITCH_DOWN, YAW_CENTER),
+        (0.0, -0.045, 0.0, PITCH_DOWN, YAW_CENTER),
+        (-0.030, 0.0, 0.0, PITCH_DOWN, YAW_CENTER),
+        (0.030, 0.0, 0.0, PITCH_DOWN, YAW_CENTER),
+        (0.0, 0.0, 0.020, PITCH_DOWN - 0.32, YAW_CENTER),
+        (0.0, 0.0, 0.020, PITCH_DOWN + 0.24, YAW_CENTER),
+        (0.0, -0.050, 0.0, PITCH_DOWN - 0.24, YAW_CENTER),
+        (0.0, 0.050, 0.0, PITCH_DOWN + 0.20, YAW_CENTER),
+        (0.0, 0.0, 0.025, PITCH_DOWN, -0.42),
+        (0.0, 0.0, 0.025, PITCH_DOWN, 0.42),
+        (0.0, 0.0, 0.0, PITCH_DOWN, YAW_CENTER),
+    )
+    SURFACE_STRIP_STEPS = (
+        (0.0, 0.0, 0.0, PITCH_DOWN, YAW_CENTER),
+        (0.0, 0.080, 0.0, PITCH_DOWN, YAW_CENTER),
+        (0.0, -0.080, 0.0, PITCH_DOWN, YAW_CENTER),
+        (-0.065, 0.0, 0.0, PITCH_DOWN - 0.24, YAW_CENTER),
+        (0.060, 0.0, 0.0, PITCH_DOWN + 0.20, YAW_CENTER),
+        (-0.075, 0.0, 0.025, PITCH_DOWN - 0.28, YAW_CENTER),
+        (0.0, 0.0, 0.080, PITCH_DOWN - 0.20, YAW_CENTER),
+    )
     DEBUG_ROOT = Path("/tmp/drop_cube_in_basket_debug")
     DEBUG_KEEP_RUNS = 6
     BASE_CMD_INTERVAL_S = 0.08
@@ -113,6 +136,7 @@ class DropCubeInBasket(Skill):
             strict_verification: If True, uncertain post-drop verification is failure.
         """
         self._cancelled = False
+        self._post_release_pose: dict[str, float] | None = None
         self._start_debug_run()
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
@@ -121,6 +145,8 @@ class DropCubeInBasket(Skill):
             self._feedback(f"Debug snapshots: {self._debug_run_dir}")
 
         if require_grasp:
+            previous_wrist = self.wrist_image
+            self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=1.0)
             held, clear_empty, detail = self._holding_state()
             if clear_empty and not held:
                 self._save_debug_snapshot("no_cube_held")
@@ -227,16 +253,29 @@ class DropCubeInBasket(Skill):
                 blocking=True,
                 gripper_position=self.GRIPPER_OPEN_POSITION,
             )
+            self._save_debug_snapshot("after_open_retry", basket_detection=detection, target_pose=target_pose)
+            held_after_retry, _, retry_detail = self._holding_state()
+            if held_after_retry:
+                self._feedback(f"Release wiggle because cube still appears held: {retry_detail}")
+                self._release_wiggle_over_basket(
+                    x=x,
+                    y=y,
+                    release_z=release_z,
+                    above_z=above_z,
+                    basket_detection=detection,
+                    target_pose=target_pose,
+                )
 
         self._feedback("Wait for cube to drop")
         time.sleep(0.9)
         self._save_debug_snapshot("after_open_wait", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Lift arm")
+        lift_pose = self._post_release_pose or {"x": x, "y": y, "z": above_z}
         if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=above_z,
+            x=lift_pose["x"],
+            y=lift_pose["y"],
+            z=lift_pose["z"],
             roll=self.ROLL,
             pitch=self.PITCH_DOWN,
             yaw=self.YAW_CENTER,
@@ -251,6 +290,45 @@ class DropCubeInBasket(Skill):
         self._feedback("Check whether cube left gripper and is in basket area")
         verified, clear_still_held, detail = self._verify_drop()
         self._save_debug_snapshot("verify_drop", basket_detection=detection, target_pose=target_pose)
+        if not verified and clear_still_held:
+            self._feedback(f"Cube still appears held; retry release over basket: {detail}")
+            if self.manipulation.move_to_cartesian_pose(
+                x=x,
+                y=y,
+                z=release_z,
+                roll=self.ROLL,
+                pitch=self.PITCH_DOWN,
+                yaw=self.YAW_CENTER,
+                duration=1.0,
+                blocking=True,
+                gripper_position=self.GRIPPER_OPEN_POSITION,
+            ):
+                self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.8, blocking=True)
+                self._release_wiggle_over_basket(
+                    x=x,
+                    y=y,
+                    release_z=release_z,
+                    above_z=above_z,
+                    basket_detection=detection,
+                    target_pose=target_pose,
+                )
+                time.sleep(0.7)
+                self._save_debug_snapshot("after_verify_release_retry", basket_detection=detection, target_pose=target_pose)
+                retry_lift_pose = self._post_release_pose or {"x": x, "y": y, "z": above_z}
+                self.manipulation.move_to_cartesian_pose(
+                    x=retry_lift_pose["x"],
+                    y=retry_lift_pose["y"],
+                    z=retry_lift_pose["z"],
+                    roll=self.ROLL,
+                    pitch=self.PITCH_DOWN,
+                    yaw=self.YAW_CENTER,
+                    duration=1.2,
+                    blocking=True,
+                    gripper_position=self.GRIPPER_OPEN_POSITION,
+                )
+                self._save_debug_snapshot("after_verify_release_retry_lift", basket_detection=detection, target_pose=target_pose)
+                verified, clear_still_held, detail = self._verify_drop()
+                self._save_debug_snapshot("verify_drop_after_release_retry", basket_detection=detection, target_pose=target_pose)
         if verified:
             return f"DROP_SUCCESS: Cube released into basket area ({detail})", SkillResult.SUCCESS
         if clear_still_held:
@@ -448,29 +526,210 @@ class DropCubeInBasket(Skill):
             left = detection.x_center - detection.width / 2.0
             right = detection.x_center + detection.width / 2.0
             if right >= 0.97 and detection.width >= 0.25:
-                effective_x_center -= detection.width * 0.18
+                effective_x_center += detection.width * 0.18
             elif left <= 0.03 and detection.width >= 0.20:
-                effective_x_center += detection.width * 0.08
+                effective_x_center -= detection.width * 0.08
 
-        y = (0.5 - effective_x_center) * 0.24 + lateral_offset_m
-        y = max(-0.14, min(0.14, y))
+        y = (0.5 - effective_x_center) * 0.36 + lateral_offset_m
+        y = max(-0.17, min(0.17, y))
 
         basket_height_m = max(0.02, min(0.16, basket_height_m))
         release_z = basket_height_m + 0.045
         release_z = max(self.MIN_RELEASE_Z, min(self.MAX_RELEASE_Z, release_z))
         return x, y, release_z
 
-    def _pose_is_reachable(self, x: float, y: float, z: float) -> bool:
+    def _pose_is_reachable(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        pitch: float | None = None,
+        yaw: float | None = None,
+    ) -> bool:
         joints = self.manipulation.solve_ik(
             x=x,
             y=y,
             z=z,
             roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
+            pitch=self.PITCH_DOWN if pitch is None else pitch,
+            yaw=self.YAW_CENTER if yaw is None else yaw,
             timeout=1.5,
         )
         return bool(joints)
+
+    def _release_wiggle_over_basket(
+        self,
+        x: float,
+        y: float,
+        release_z: float,
+        above_z: float,
+        basket_detection: VisionDetection | None = None,
+        target_pose: dict[str, float] | None = None,
+    ) -> bool:
+        moved = False
+        surface_strip_used = False
+        previous_wrist = self.wrist_image
+        for index, (dx, dy, dz, pitch, yaw) in enumerate(self.RELEASE_WIGGLE_STEPS, start=1):
+            tx = max(0.16, min(0.38, x + dx))
+            ty = max(-0.17, min(0.17, y + dy))
+            tz = max(self.MIN_RELEASE_Z, min(above_z, release_z + dz))
+            if not self._pose_is_reachable(tx, ty, tz, pitch=pitch, yaw=yaw):
+                self.logger.warning(
+                    f"[DropCubeInBasket] skipping unreachable release wiggle pose x={tx:.3f}, y={ty:.3f}, z={tz:.3f}, pitch={pitch:.2f}, yaw={yaw:.2f}"
+                )
+                continue
+            if not self.manipulation.move_to_cartesian_pose(
+                x=tx,
+                y=ty,
+                z=tz,
+                roll=self.ROLL,
+                pitch=pitch,
+                yaw=yaw,
+                duration=0.75,
+                blocking=True,
+                gripper_position=self.GRIPPER_OPEN_POSITION,
+            ):
+                continue
+            moved = True
+            self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.35, blocking=True)
+            self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.45)
+            previous_wrist = self.wrist_image
+            self._save_debug_snapshot(
+                f"release_wiggle_step_{index}",
+                basket_detection=basket_detection,
+                target_pose=target_pose,
+            )
+            held, _, detail = self._holding_state()
+            if not held:
+                self._feedback(f"Release wiggle cleared held-cube evidence: {detail}")
+                break
+        else:
+            held, _, detail = self._holding_state()
+            if held:
+                self._feedback(f"Surface strip release because cube is still trapped: {detail}")
+                surface_strip_used = self._surface_strip_release(
+                    x=x,
+                    y=y,
+                    release_z=release_z,
+                    above_z=above_z,
+                    basket_detection=basket_detection,
+                    target_pose=target_pose,
+                )
+
+        if surface_strip_used:
+            self._retreat_after_surface_strip(
+                x=x,
+                y=y,
+                above_z=above_z,
+                basket_detection=basket_detection,
+                target_pose=target_pose,
+            )
+            return moved or surface_strip_used
+
+        if self._pose_is_reachable(x, y, release_z, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER):
+            self.manipulation.move_to_cartesian_pose(
+                x=x,
+                y=y,
+                z=release_z,
+                roll=self.ROLL,
+                pitch=self.PITCH_DOWN,
+                yaw=self.YAW_CENTER,
+                duration=0.65,
+                blocking=True,
+                gripper_position=self.GRIPPER_OPEN_POSITION,
+            )
+        return moved
+
+    def _retreat_after_surface_strip(
+        self,
+        x: float,
+        y: float,
+        above_z: float,
+        basket_detection: VisionDetection | None = None,
+        target_pose: dict[str, float] | None = None,
+    ) -> bool:
+        retreat_x = max(0.16, min(0.38, x - 0.10))
+        lateral_away = 0.10 if y <= 0.0 else -0.10
+        retreat_y = max(-0.17, min(0.17, y + lateral_away))
+        if not self._pose_is_reachable(retreat_x, retreat_y, above_z, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER):
+            retreat_x = max(0.16, min(0.38, x - 0.06))
+            retreat_y = max(-0.17, min(0.17, y + lateral_away * 0.6))
+            if not self._pose_is_reachable(retreat_x, retreat_y, above_z, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER):
+                self.logger.warning("[DropCubeInBasket] no reachable post-strip retreat pose")
+                return False
+
+        if not self.manipulation.move_to_cartesian_pose(
+            x=retreat_x,
+            y=retreat_y,
+            z=above_z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=1.0,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN_POSITION,
+        ):
+            return False
+        self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.4, blocking=True)
+        self._post_release_pose = {"x": retreat_x, "y": retreat_y, "z": above_z}
+        time.sleep(0.25)
+        self._save_debug_snapshot(
+            "surface_strip_retreat",
+            basket_detection=basket_detection,
+            target_pose=target_pose,
+        )
+        held, _, detail = self._holding_state()
+        if not held:
+            self._feedback(f"Post-strip retreat cleared held-cube evidence: {detail}")
+        return True
+
+    def _surface_strip_release(
+        self,
+        x: float,
+        y: float,
+        release_z: float,
+        above_z: float,
+        basket_detection: VisionDetection | None = None,
+        target_pose: dict[str, float] | None = None,
+    ) -> bool:
+        moved = False
+        strip_z = max(0.035, min(self.SURFACE_STRIP_Z, release_z - 0.030))
+        previous_wrist = self.wrist_image
+        for index, (dx, dy, dz, pitch, yaw) in enumerate(self.SURFACE_STRIP_STEPS, start=1):
+            tx = max(0.16, min(0.38, x + dx))
+            ty = max(-0.17, min(0.17, y + dy))
+            tz = max(0.035, min(above_z, strip_z + dz))
+            if not self._pose_is_reachable(tx, ty, tz, pitch=pitch, yaw=yaw):
+                self.logger.warning(
+                    f"[DropCubeInBasket] skipping unreachable surface strip pose x={tx:.3f}, y={ty:.3f}, z={tz:.3f}, pitch={pitch:.2f}, yaw={yaw:.2f}"
+                )
+                continue
+            if not self.manipulation.move_to_cartesian_pose(
+                x=tx,
+                y=ty,
+                z=tz,
+                roll=self.ROLL,
+                pitch=pitch,
+                yaw=yaw,
+                duration=0.9,
+                blocking=True,
+                gripper_position=self.GRIPPER_OPEN_POSITION,
+            ):
+                continue
+            moved = True
+            self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.45, blocking=True)
+            self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.45)
+            previous_wrist = self.wrist_image
+            self._save_debug_snapshot(
+                f"surface_strip_step_{index}",
+                basket_detection=basket_detection,
+                target_pose=target_pose,
+            )
+            held, _, detail = self._holding_state()
+            if not held:
+                self._feedback(f"Surface strip cleared held-cube evidence: {detail}")
+                break
+        return moved
 
     def _verify_drop(self) -> tuple[bool, bool, str]:
         previous_main = self.main_image
@@ -489,15 +748,11 @@ class DropCubeInBasket(Skill):
             and self._wrist_cube_in_gripper(wrist_cube)
         )
         wrist_clear = wrist_cube is None or wrist_cube.confidence < 0.25 or not wrist_cube_in_gripper
-        if basket_visible and wrist_clear and (not held or clear_empty):
+        if held:
+            return False, True, f"cube still appears held; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
+        if basket_visible and (wrist_clear or clear_empty):
             basket_detail = basket.as_dict() if basket else None
             return True, False, f"gripper_empty_or_clear=True; basket={basket_detail}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
-        if basket_visible and wrist_clear:
-            return True, False, f"wrist_clear_from_gripper=True; basket={basket.as_dict() if basket else None}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
-        if held and wrist_cube_in_gripper:
-            return False, True, f"wrist_cube={wrist_cube.as_dict()}; {gripper_detail}"
-        if basket_visible and clear_empty:
-            return True, False, f"gripper_clear_empty=True; basket={basket.as_dict() if basket else None}; {gripper_detail}"
         return False, False, f"wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
 
     def _wrist_cube_in_gripper(self, detection: VisionDetection) -> bool:
@@ -535,8 +790,67 @@ class DropCubeInBasket(Skill):
         held_by_position = position is not None and position < 0.08
         clear_empty = bool(open_like)
         held_by_effort = effort is not None and effort >= 8.0 and not open_like
-        detail = f"gripper_position={position}, gripper_effort={effort}"
-        return held_by_position or held_by_effort, clear_empty and not held_by_effort, detail
+        wrist_held, wrist_detail = self._wrist_holding_evidence()
+        detail = f"gripper_position={position}, gripper_effort={effort}; {wrist_detail}"
+        held = held_by_position or held_by_effort or wrist_held
+        return held, clear_empty and not held_by_effort and not wrist_held, detail
+
+    def _wrist_holding_evidence(self) -> tuple[bool, str]:
+        cv2 = getattr(_cube_vision, "cv2", None)
+        np = getattr(_cube_vision, "np", None)
+        if cv2 is None or np is None:
+            return False, "wrist_holding_unavailable"
+        image = _cube_vision.decode_b64_image(self.wrist_image)
+        if image is None:
+            return False, "wrist_holding_no_image"
+
+        h, w = image.shape[:2]
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([0, 45, 55]), np.array([179, 255, 255]))
+        mask[: int(h * 0.18), :] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: tuple[float, dict[str, float]] | None = None
+        for contour in contours:
+            area_px = cv2.contourArea(contour)
+            if area_px < w * h * 0.018:
+                continue
+            x, y, bw, bh = cv2.boundingRect(contour)
+            if bw <= 0 or bh <= 0:
+                continue
+            x_center = (x + bw / 2.0) / float(w)
+            y_center = (y + bh / 2.0) / float(h)
+            width = bw / float(w)
+            height = bh / float(h)
+            bottom = (y + bh) / float(h)
+            # After release the wrist camera often sees floor cubes between the
+            # open jaws. Treat only large, centered, lower-frame blobs as
+            # plausible evidence that a cube is still trapped in the gripper.
+            if width < 0.16 or height < 0.18 or bottom < 0.78 or y_center < 0.58:
+                continue
+            if x_center < 0.30 or x_center > 0.70:
+                continue
+            patch = mask[y : y + bh, x : x + bw]
+            fill = float(cv2.countNonZero(patch)) / float(max(1, bw * bh))
+            if fill < 0.12:
+                continue
+            score = width * height * fill
+            detail = {
+                "x_center": round(float(x_center), 3),
+                "y_center": round(float(y_center), 3),
+                "width": round(float(width), 3),
+                "height": round(float(height), 3),
+                "bottom": round(float(bottom), 3),
+                "fill": round(float(fill), 3),
+            }
+            if best is None or score > best[0]:
+                best = (score, detail)
+
+        if best is None:
+            return False, "wrist_holding=False"
+        return True, f"wrist_holding=True blob={best[1]}"
 
     def _prepare_arm_for_basket_search(self) -> bool:
         """Move a random post-pick pose into a lifted joint-space carry pose."""

@@ -55,9 +55,9 @@ class PickUpCube(Skill):
     MAX_ROTATE_STEP_RAD = 0.32
     CENTER_TOLERANCE = 0.08
     WRIST_HANDOFF_X_TOLERANCE = 0.09
-    NEAR_SIZE = 0.060
-    NEAR_Y = 0.58
-    NEAR_Y_MIN_SIZE = 0.052
+    NEAR_SIZE = 0.070
+    NEAR_Y = 0.62
+    NEAR_Y_MIN_SIZE = 0.058
     SEARCH_ROTATION_RAD = math.radians(28.0)
     DEBUG_ROOT = Path("/tmp/pick_up_cube_debug")
     DEBUG_KEEP_RUNS = 8
@@ -66,6 +66,9 @@ class PickUpCube(Skill):
     WHITE_GROUND_FORWARD_LOWER_RATIO = 0.30
     WHITE_SUPPORT_MIN_RATIO = 0.30
     WHITE_GROUND_RECOVERY_STEPS = 4
+    MAIN_OCCLUSION_MIN_Y = 0.68
+    MAIN_OCCLUSION_SIDE_DARK_RATIO = 0.42
+    MAIN_OCCLUSION_EXPANDED_DARK_RATIO = 0.58
     BASE_CMD_INTERVAL_S = 0.08
     MIN_PICKABLE_SIZE = 0.025
     MIN_PICKABLE_SHORT_SIDE = 0.026
@@ -87,6 +90,13 @@ class PickUpCube(Skill):
     WRIST_MAX_TOTAL_NUDGE_M = 0.200
     WRIST_LOST_RECOVERY_FRACTION = 0.60
     WRIST_PARTIAL_LOST_RECOVERY_FRACTION = 0.35
+    WRIST_NO_CUBE_RECOVERY_OFFSETS = (
+        (-0.050, 0.0),
+        (-0.085, 0.0),
+        (0.045, 0.0),
+        (0.0, -0.035),
+        (0.0, 0.035),
+    )
     WRIST_READY_X_TOLERANCE = 0.065
     WRIST_READY_MIN_Y = 0.46
     WRIST_READY_MAX_Y = 0.80
@@ -97,12 +107,17 @@ class PickUpCube(Skill):
     WRIST_CLOSE_X_MAX = 0.53
     WRIST_CLOSE_MIN_Y = 0.55
     WRIST_CLOSE_MAX_Y = 0.91
+    WRIST_CLOSE_ATTEMPT_X_MIN = 0.41
+    WRIST_CLOSE_ATTEMPT_X_MAX = 0.59
+    WRIST_CLOSE_ATTEMPT_MIN_Y = 0.48
+    WRIST_CLOSE_ATTEMPT_MAX_Y = 0.96
     WRIST_PREGRASP_MAX_Y = 0.86
     WRIST_CLOSE_REFINE_STEPS = 3
     WRIST_CLOSE_REFINE_MAX_X_ERROR = 0.20
     WRIST_CLOSE_REFINE_MAX_NUDGE_M = 0.024
     WRIST_CLOSE_REFINE_MIN_NUDGE_M = 0.002
     WRIST_CLOSE_REFINE_MAX_TOTAL_NUDGE_M = 0.060
+    MAIN_CAMERA_RECOVERY_SCAN_STEPS = 5
 
     def __init__(self, logger):
         super().__init__(logger)
@@ -120,8 +135,8 @@ class PickUpCube(Skill):
             "The cube may be any color. The skill first moves the arm to a "
             "verified high joint-space initial pose, then opens the gripper, "
             "verifies the distal arm hardware is off the floor, scans by "
-            "moving the base/head, aligns to the cube, checks IK, "
-            "grasps, lifts, and returns failure only "
+            "moving the base/head, keeps using the wheels and main camera until "
+            "the cube is close enough for handoff, checks IK, grasps, lifts, and returns failure only "
             "when the cube cannot be found, IK is unreachable, motion fails, or the "
             "post-grasp check clearly shows an empty gripper. Retry parameters: "
             "forward_offset_m shifts the grasp forward/back, lateral_offset_m shifts "
@@ -134,7 +149,8 @@ class PickUpCube(Skill):
             "If the skill reports CUBE_NOT_FOUND, retry with a larger max_scan_steps. "
             "If it reports IK_FAILED, retry with a small forward_offset_m such as -0.03 "
             "or lateral_offset_m +/-0.03. If it reports GRASP_EMPTY, retry with "
-            "grasp_z_offset_m=-0.005 and/or close_strength=0.30."
+            "grasp_z_offset_m=-0.005 and/or close_strength=0.30. If it reports "
+            "GRASP_SUCCESS_UNCERTAIN, treat the cube as likely held and continue to the drop."
         )
 
     def execute(
@@ -145,7 +161,7 @@ class PickUpCube(Skill):
         close_strength: float = DEFAULT_CLOSE_STRENGTH,
         cube_size_m: float = 0.04,
         max_scan_steps: int = 12,
-        strict_verification: bool = True,
+        strict_verification: bool = False,
         fast_execution: bool = False,
     ):
         """Find and pick up a floor cube.
@@ -157,7 +173,7 @@ class PickUpCube(Skill):
             close_strength: Extra closing radians beyond neutral closed position.
             cube_size_m: Approximate cube side length, used for grasp height.
             max_scan_steps: Number of rotate-and-detect attempts before giving up.
-            strict_verification: If True, uncertain grasp verification is treated as failure.
+            strict_verification: If True, uncertain grasp verification gets a second look before success.
             fast_execution: Accepted for agent compatibility; this baseline performs one fresh attempt.
         """
         self._cancelled = False
@@ -214,38 +230,15 @@ class PickUpCube(Skill):
         self._feedback(f"Cube detected: {detection.as_dict()}", annotated)
         self._save_debug_snapshot("cube_detected", target_detection=detection)
 
-        self._feedback("Estimate cube position")
-        x, y, grasp_z = self._estimate_grasp_pose(
+        pregrasp_ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
             detection=detection,
             cube_size_m=cube_size_m,
             forward_offset_m=forward_offset_m,
             lateral_offset_m=lateral_offset_m,
             grasp_z_offset_m=grasp_z_offset_m,
         )
-        self.logger.info(f"[PickUpCube] estimated pose x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}")
-        target_pose = {"x": x, "y": y, "grasp_z": grasp_z, "pre_grasp_z": self.PRE_GRASP_Z}
-        self._save_debug_snapshot("estimated_pose", target_detection=detection, target_pose=target_pose)
-
-        self._feedback("Check IK")
-        if not self._pose_is_reachable(x, y, self.PRE_GRASP_Z) or not self._pose_is_reachable(x, y, grasp_z):
-            self._save_debug_snapshot("ik_failed", target_detection=detection, target_pose=target_pose)
-            return f"IK_FAILED: Estimated cube pose is unreachable x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}", SkillResult.FAILURE
-
-        self._feedback("Move to pre-grasp pose")
-        if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=self.PRE_GRASP_Z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=2.0,
-            blocking=True,
-            gripper_position=self.GRIPPER_OPEN,
-        ):
-            self._save_debug_snapshot("pre_grasp_move_failed", target_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Could not move to pre-grasp pose", SkillResult.FAILURE
-        self._save_debug_snapshot("pre_grasp", target_detection=detection, target_pose=target_pose)
+        if not pregrasp_ok:
+            return failure, SkillResult.FAILURE
 
         x, y, wrist_detail, wrist_ready = self._refine_pregrasp_from_wrist(
             x=x,
@@ -256,6 +249,40 @@ class PickUpCube(Skill):
         target_pose.update({"x": x, "y": y, "wrist_refine": wrist_detail, "wrist_ready": wrist_ready})
         self._feedback(f"Wrist pre-grasp check: {wrist_detail}")
         self._save_debug_snapshot("after_wrist_pregrasp_refine", target_detection=detection, target_pose=target_pose)
+        if not wrist_ready:
+            recovered_detection, recovery_detail = self._recover_with_main_camera_and_wheels(
+                target_detection=detection,
+                reason="wrist_pregrasp_not_ready",
+            )
+            if recovered_detection is not None:
+                detection = recovered_detection
+                annotated = annotate_detection(self.main_image, detection)
+                self._feedback(f"Main-camera recovery cube: {detection.as_dict()}", annotated)
+                self._save_debug_snapshot("main_camera_recovered_cube", target_detection=detection)
+                pregrasp_ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
+                    detection=detection,
+                    cube_size_m=cube_size_m,
+                    forward_offset_m=forward_offset_m,
+                    lateral_offset_m=lateral_offset_m,
+                    grasp_z_offset_m=grasp_z_offset_m,
+                )
+                if not pregrasp_ok:
+                    return f"{failure}; recovery={recovery_detail}", SkillResult.FAILURE
+                x, y, wrist_detail, wrist_ready = self._refine_pregrasp_from_wrist(
+                    x=x,
+                    y=y,
+                    z=self.PRE_GRASP_Z,
+                    target_detection=detection,
+                )
+                target_pose.update({"x": x, "y": y, "wrist_refine": wrist_detail, "wrist_ready": wrist_ready})
+                self._feedback(f"Wrist pre-grasp check after main-camera recovery: {wrist_detail}")
+                self._save_debug_snapshot(
+                    "after_main_camera_recovery_wrist_refine",
+                    target_detection=detection,
+                    target_pose=target_pose,
+                )
+            else:
+                self._feedback(f"Main-camera recovery did not produce a grasp-ready cube: {recovery_detail}")
         if not wrist_ready:
             return f"WRIST_NOT_GRASP_READY: {wrist_detail}", SkillResult.FAILURE
 
@@ -277,7 +304,11 @@ class PickUpCube(Skill):
         self._wait_for_fresh_image("wrist_image", previous_wrist_before_descent, timeout_s=0.8)
         self._save_debug_snapshot("at_grasp_height_before_close", target_detection=detection, target_pose=target_pose)
         target_color = self._detection_color_name(detection)
-        pre_close_wrist = self._select_wrist_grasp_candidate(self.wrist_image, preferred_color=target_color)
+        pre_close_wrist = self._select_wrist_grasp_candidate(
+            self.wrist_image,
+            preferred_color=target_color,
+            allow_top_edge=True,
+        )
         ready_to_close = self._wrist_detection_ready_to_close(pre_close_wrist)
         close_refine_detail = ""
         if not ready_to_close:
@@ -294,9 +325,16 @@ class PickUpCube(Skill):
                 self._feedback(f"Post-descent wrist refine: {close_refine_detail}")
                 target_pose.update({"x": x, "y": y, "wrist_close_refine": close_refine_detail})
 
+        if not ready_to_close and self._wrist_detection_close_attempt_allowed(pre_close_wrist):
+            detail = pre_close_wrist.as_dict() if pre_close_wrist is not None else None
+            self._feedback(f"Wrist close check is imperfect; attempting careful close with visible cube ({detail})")
+            target_pose.update({"wrist_close_lenient": detail})
+            self._save_debug_snapshot("pre_close_wrist_lenient_close", target_detection=detection, target_pose=target_pose)
+            ready_to_close = True
+
         if not ready_to_close:
             detail = pre_close_wrist.as_dict() if pre_close_wrist is not None else None
-            self._feedback(f"Abort close: wrist cube is not centered under gripper ({detail})")
+            self._feedback(f"Cannot close safely: wrist cube is not visible near gripper ({detail})")
             self._save_debug_snapshot("pre_close_wrist_not_ready", target_detection=detection, target_pose=target_pose)
             self.manipulation.move_to_cartesian_pose(
                 x=x,
@@ -354,10 +392,100 @@ class PickUpCube(Skill):
         if verified:
             return f"GRASP_SUCCESS: Cube grasped ({detail})", SkillResult.SUCCESS
         if clear_empty:
+            self._feedback("First grasp was empty; retrying close once")
+            verified_retry, clear_empty_retry, retry_detail = self._retry_empty_grasp_once(
+                x=x,
+                y=y,
+                grasp_z=grasp_z,
+                close_strength=close_strength,
+                target_detection=detection,
+                target_pose=target_pose,
+            )
+            combined_detail = f"{detail}; retry={retry_detail}"
+            if verified_retry:
+                return f"GRASP_SUCCESS: Cube grasped after retry ({combined_detail})", SkillResult.SUCCESS
+            if not clear_empty_retry and not strict_verification:
+                return f"GRASP_SUCCESS_UNCERTAIN: Retry completed; verification is uncertain ({combined_detail})", SkillResult.SUCCESS
             return f"GRASP_EMPTY: Cube was not grasped ({detail})", SkillResult.FAILURE
         if strict_verification:
-            return f"GRASP_UNCERTAIN: Could not verify grasp ({detail})", SkillResult.FAILURE
+            self._feedback("Grasp verification uncertain; taking a second look instead of aborting")
+            verified_again, clear_empty_again, detail_again = self._verify_grasp(
+                close_strength=close_strength,
+                target_detection=detection,
+            )
+            self._save_debug_snapshot("verify_grasp_second_look", target_detection=detection, target_pose=target_pose)
+            combined_detail = f"{detail}; second_look={detail_again}"
+            if verified_again:
+                return f"GRASP_SUCCESS: Cube grasped ({combined_detail})", SkillResult.SUCCESS
+            if clear_empty_again:
+                return f"GRASP_EMPTY: Cube was not grasped ({combined_detail})", SkillResult.FAILURE
+            return (
+                f"GRASP_SUCCESS_UNCERTAIN: Grasp motion completed; verification is uncertain, not clearly empty ({combined_detail})",
+                SkillResult.SUCCESS,
+            )
         return f"GRASP_SUCCESS_UNCERTAIN: Grasp motion completed, but verification is uncertain ({detail})", SkillResult.SUCCESS
+
+    def _retry_empty_grasp_once(
+        self,
+        x: float,
+        y: float,
+        grasp_z: float,
+        close_strength: float,
+        target_detection: VisionDetection | None,
+        target_pose: dict[str, float],
+    ) -> tuple[bool, bool, str]:
+        retry_strength = min(0.38, abs(close_strength) + 0.08)
+        if not self.manipulation.move_to_cartesian_pose(
+            x=x,
+            y=y,
+            z=grasp_z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=1.0,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN,
+        ):
+            self._save_debug_snapshot("retry_descent_failed", target_detection=target_detection, target_pose=target_pose)
+            return False, True, "retry_descent_failed"
+        self._save_debug_snapshot("retry_at_grasp_height", target_detection=target_detection, target_pose=target_pose)
+
+        closed = self.manipulation.close_gripper(strength=retry_strength, duration=1.0, blocking=True)
+        if not closed:
+            closed = self.manipulation.move_to_cartesian_pose(
+                x=x,
+                y=y,
+                z=grasp_z,
+                roll=self.ROLL,
+                pitch=self.PITCH_DOWN,
+                yaw=self.YAW_CENTER,
+                duration=0.9,
+                blocking=True,
+                gripper_position=-retry_strength,
+            )
+        if not closed:
+            self._save_debug_snapshot("retry_close_failed", target_detection=target_detection, target_pose=target_pose)
+            return False, True, "retry_close_failed"
+        time.sleep(0.35)
+        self._save_debug_snapshot("after_retry_close", target_detection=target_detection, target_pose=target_pose)
+
+        if not self.manipulation.move_to_cartesian_pose(
+            x=x,
+            y=y,
+            z=self.LIFT_Z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=1.2,
+            blocking=True,
+            gripper_position=-retry_strength,
+        ):
+            self._save_debug_snapshot("retry_lift_failed", target_detection=target_detection, target_pose=target_pose)
+            return False, False, "retry_lift_failed"
+        self._save_debug_snapshot("after_retry_lift", target_detection=target_detection, target_pose=target_pose)
+        result = self._verify_grasp(close_strength=retry_strength, target_detection=target_detection)
+        self._save_debug_snapshot("verify_grasp_after_retry", target_detection=target_detection, target_pose=target_pose)
+        return result
 
     def cancel(self):
         self._cancelled = True
@@ -483,6 +611,85 @@ class PickUpCube(Skill):
             if values is not None:
                 snapshot[field] = [float(value) for value in values]
         return snapshot
+
+    def _move_to_pregrasp_from_detection(
+        self,
+        detection: VisionDetection,
+        cube_size_m: float,
+        forward_offset_m: float,
+        lateral_offset_m: float,
+        grasp_z_offset_m: float,
+    ) -> tuple[bool, float, float, float, dict[str, object], str]:
+        self._feedback("Estimate cube position")
+        x, y, grasp_z = self._estimate_grasp_pose(
+            detection=detection,
+            cube_size_m=cube_size_m,
+            forward_offset_m=forward_offset_m,
+            lateral_offset_m=lateral_offset_m,
+            grasp_z_offset_m=grasp_z_offset_m,
+        )
+        self.logger.info(f"[PickUpCube] estimated pose x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}")
+        target_pose: dict[str, object] = {"x": x, "y": y, "grasp_z": grasp_z, "pre_grasp_z": self.PRE_GRASP_Z}
+        self._save_debug_snapshot("estimated_pose", target_detection=detection, target_pose=target_pose)
+
+        self._feedback("Check IK")
+        if not self._pose_is_reachable(x, y, self.PRE_GRASP_Z) or not self._pose_is_reachable(x, y, grasp_z):
+            self._save_debug_snapshot("ik_failed", target_detection=detection, target_pose=target_pose)
+            return (
+                False,
+                x,
+                y,
+                grasp_z,
+                target_pose,
+                f"IK_FAILED: Estimated cube pose is unreachable x={x:.3f}, y={y:.3f}, z={grasp_z:.3f}",
+            )
+
+        self._feedback("Move to pre-grasp pose")
+        if not self.manipulation.move_to_cartesian_pose(
+            x=x,
+            y=y,
+            z=self.PRE_GRASP_Z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=2.0,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN,
+        ):
+            self._save_debug_snapshot("pre_grasp_move_failed", target_detection=detection, target_pose=target_pose)
+            return False, x, y, grasp_z, target_pose, "MOVE_FAILED: Could not move to pre-grasp pose"
+
+        self._save_debug_snapshot("pre_grasp", target_detection=detection, target_pose=target_pose)
+        return True, x, y, grasp_z, target_pose, ""
+
+    def _recover_with_main_camera_and_wheels(
+        self,
+        target_detection: VisionDetection | None,
+        reason: str,
+    ) -> tuple[VisionDetection | None, str]:
+        self._feedback(f"{reason}: lift arm clear, reacquire with main camera, and realign with wheels")
+        if not self.move_to_main_camera_clear_pose():
+            self._save_debug_snapshot(f"{reason}_main_camera_clear_failed", target_detection=target_detection)
+            return None, "main_camera_clear_failed"
+
+        previous_main_image = self.main_image
+        self.head.set_position(self.HEAD_FLOOR_DEG)
+        time.sleep(0.35)
+        self._wait_for_fresh_image("main_image", previous_main_image, timeout_s=1.0)
+        self._save_debug_snapshot(f"{reason}_main_camera_recovery_start", target_detection=target_detection)
+
+        boundary_ok, boundary_detail = self._recover_to_white_ground_if_needed()
+        if not boundary_ok:
+            self._save_debug_snapshot(f"{reason}_white_ground_recovery_failed", target_detection=target_detection)
+            return None, f"white_ground_not_visible: {boundary_detail}"
+
+        detection, detection_failure = self._find_and_align_cube(max_scan_steps=self.MAIN_CAMERA_RECOVERY_SCAN_STEPS)
+        if self._cancelled:
+            return None, "cancelled"
+        if detection is None:
+            self._save_debug_snapshot(f"{reason}_main_camera_recovery_no_cube", target_detection=target_detection)
+            return None, detection_failure or "cube_not_found_after_main_camera_recovery"
+        return detection, "main_camera_recovery_aligned"
 
     def _find_and_align_cube(self, max_scan_steps: int) -> tuple[VisionDetection | None, str | None]:
         detection = None
@@ -701,6 +908,15 @@ class PickUpCube(Skill):
             return False
         if support is not None and support.get("below_white_ratio", 0.0) < self.WHITE_SUPPORT_MIN_RATIO:
             return False
+        if support is not None and detection.y_center >= self.MAIN_OCCLUSION_MIN_Y:
+            side_dark_ratio = max(
+                support.get("left_dark_ratio", 0.0),
+                support.get("right_dark_ratio", 0.0),
+            )
+            if side_dark_ratio >= self.MAIN_OCCLUSION_SIDE_DARK_RATIO:
+                return False
+            if support.get("expanded_dark_ratio", 0.0) >= self.MAIN_OCCLUSION_EXPANDED_DARK_RATIO:
+                return False
         return True
 
     def _main_detection_close_enough(self, detection: VisionDetection) -> bool:
@@ -728,10 +944,46 @@ class PickUpCube(Skill):
         y2 = min(h, y_bottom + max(8, int(0.08 * h)))
         surround = white[y1:y_mid, x1:x2]
         below = white[y_bottom:y2, x1:x2]
-        return {
+        support = {
             "below_white_ratio": round(float(np.count_nonzero(below)) / float(max(1, below.size)), 3),
             "surround_white_ratio": round(float(np.count_nonzero(surround)) / float(max(1, surround.size)), 3),
         }
+        support.update(self._candidate_occlusion_metrics(detection, image))
+        return support
+
+    def _candidate_occlusion_metrics(self, detection: VisionDetection, image) -> dict[str, float]:
+        cv2 = getattr(_cube_vision, "cv2", None)
+        np = getattr(_cube_vision, "np", None)
+        if cv2 is None or np is None or image is None:
+            return {}
+        h, w = image.shape[:2]
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        dark = hsv[:, :, 2] <= 80
+
+        left = detection.x_center - detection.width / 2.0
+        right = detection.x_center + detection.width / 2.0
+        top = detection.y_center - detection.height / 2.0
+        bottom = detection.y_center + detection.height / 2.0
+
+        y1 = max(0, int((top - 0.03) * h))
+        y2 = min(h, int((bottom + 0.03) * h))
+        left_x1 = max(0, int((left - 0.08) * w))
+        left_x2 = max(0, int(left * w))
+        right_x1 = min(w, int(right * w))
+        right_x2 = min(w, int((right + 0.08) * w))
+        expanded_x1 = max(0, int((left - 0.05) * w))
+        expanded_x2 = min(w, int((right + 0.05) * w))
+        expanded_y1 = max(0, int((top - 0.05) * h))
+        expanded_y2 = min(h, int((bottom + 0.05) * h))
+
+        return {
+            "left_dark_ratio": round(self._mask_ratio(dark[y1:y2, left_x1:left_x2], np), 3),
+            "right_dark_ratio": round(self._mask_ratio(dark[y1:y2, right_x1:right_x2], np), 3),
+            "expanded_dark_ratio": round(self._mask_ratio(dark[expanded_y1:expanded_y2, expanded_x1:expanded_x2], np), 3),
+        }
+
+    def _mask_ratio(self, mask, np_module) -> float:
+        return float(np_module.count_nonzero(mask)) / float(max(1, mask.size))
 
     def _white_ground_candidate_score(
         self,
@@ -800,6 +1052,7 @@ class PickUpCube(Skill):
         last_dy = 0.0
         last_partial_edge = False
         recovered_after_loss = False
+        no_detection_sweep_done = False
         for step in range(self.WRIST_REFINE_STEPS):
             previous_wrist = self.wrist_image
             self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
@@ -849,6 +1102,21 @@ class PickUpCube(Skill):
                         time.sleep(0.25)
                         continue
                     details.append(f"lost_wrist_cube_recover_failed step={step + 1}")
+                if not no_detection_sweep_done:
+                    no_detection_sweep_done = True
+                    recovered = self._sweep_pregrasp_when_wrist_has_no_cube(
+                        base_x=base_x,
+                        base_y=base_y,
+                        current_x=x,
+                        current_y=y,
+                        z=z,
+                        preferred_color=preferred_color,
+                        step=step + 1,
+                    )
+                    if recovered is not None:
+                        x, y, detection, detail = recovered
+                        details.append(detail)
+                        continue
                 return x, y, "; ".join(details + [f"step={step + 1} no_wrist_cube"]), False
             recovered_after_loss = False
             if self._wrist_detection_ready_for_descent(detection):
@@ -905,6 +1173,67 @@ class PickUpCube(Skill):
         details.append(f"final_wrist_centered_for_descent={final_ready} wrist_cube={final_detail}")
         return x, y, "; ".join(details), final_ready
 
+    def _sweep_pregrasp_when_wrist_has_no_cube(
+        self,
+        base_x: float,
+        base_y: float,
+        current_x: float,
+        current_y: float,
+        z: float,
+        preferred_color: str | None,
+        step: int,
+    ) -> tuple[float, float, VisionDetection, str] | None:
+        for offset_index, (dx, dy) in enumerate(self.WRIST_NO_CUBE_RECOVERY_OFFSETS, start=1):
+            candidate_x = max(
+                base_x - self.WRIST_MAX_TOTAL_NUDGE_M,
+                min(base_x + self.WRIST_MAX_TOTAL_NUDGE_M, base_x + dx),
+            )
+            candidate_y = max(
+                base_y - self.WRIST_MAX_TOTAL_NUDGE_M,
+                min(base_y + self.WRIST_MAX_TOTAL_NUDGE_M, base_y + dy),
+            )
+            if abs(candidate_x - current_x) < 0.003 and abs(candidate_y - current_y) < 0.003:
+                continue
+            detail_prefix = (
+                f"no_wrist_cube_sweep step={step} option={offset_index} "
+                f"dx={candidate_x - current_x:.3f}, dy={candidate_y - current_y:.3f}"
+            )
+            if not self._pose_is_reachable(candidate_x, candidate_y, z):
+                continue
+            previous_wrist = self.wrist_image
+            if not self.manipulation.move_to_cartesian_pose(
+                x=candidate_x,
+                y=candidate_y,
+                z=z,
+                roll=self.ROLL,
+                pitch=self.PITCH_DOWN,
+                yaw=self.YAW_CENTER,
+                duration=0.75,
+                blocking=True,
+                gripper_position=self.GRIPPER_OPEN,
+            ):
+                continue
+            self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
+            detection = self._select_wrist_pregrasp_candidate(self.wrist_image, preferred_color)
+            self._save_debug_snapshot(
+                f"wrist_no_cube_sweep_step_{step}_{offset_index}",
+                target_pose={
+                    "x": candidate_x,
+                    "y": candidate_y,
+                    "z": z,
+                    "wrist_refine": detail_prefix,
+                    "wrist_cube": detection.as_dict() if detection else None,
+                },
+            )
+            if detection is not None:
+                return (
+                    candidate_x,
+                    candidate_y,
+                    detection,
+                    f"{detail_prefix}; wrist_cube={detection.as_dict()}",
+                )
+        return None
+
     def _select_wrist_pregrasp_candidate(
         self,
         image_b64: str | None,
@@ -949,7 +1278,11 @@ class PickUpCube(Skill):
             if detection is None:
                 previous_wrist = self.wrist_image
                 self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
-                detection = self._select_wrist_grasp_candidate(self.wrist_image, preferred_color=preferred_color)
+                detection = self._select_wrist_grasp_candidate(
+                    self.wrist_image,
+                    preferred_color=preferred_color,
+                    allow_top_edge=True,
+                )
                 if self._wrist_detection_ready_to_close(detection):
                     detail = "; ".join(details + [f"close_refine_fresh_ready step={step + 1} wrist_cube={detection.as_dict()}"])
                     return x, y, detection, detail, True
@@ -1005,7 +1338,11 @@ class PickUpCube(Skill):
 
             y = refined_y
             self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
-            detection = self._select_wrist_grasp_candidate(self.wrist_image, preferred_color=preferred_color)
+            detection = self._select_wrist_grasp_candidate(
+                self.wrist_image,
+                preferred_color=preferred_color,
+                allow_top_edge=True,
+            )
             refreshed_detail = detection.as_dict() if detection is not None else None
             details.append(f"{step_detail}; refreshed_wrist_cube={refreshed_detail}")
             debug_pose = dict(target_pose)
@@ -1157,6 +1494,10 @@ class PickUpCube(Skill):
         max_area_fraction = 0.18 if allow_gripper_zone else 0.090
         max_width = 0.58 if allow_gripper_zone else 0.50
         max_height = 0.58 if allow_gripper_zone else 0.50
+        if allow_gripper_zone and allow_top_edge:
+            max_area_fraction = 0.42
+            max_width = 0.85
+            max_height = 0.78
         for contour in contours:
             area_px = cv2.contourArea(contour)
             if area_px < w * h * 0.0007 or area_px > w * h * max_area_fraction:
@@ -1351,12 +1692,29 @@ class PickUpCube(Skill):
                 and detection.width >= 0.055
                 and detection.height >= 0.055
             )
+        if detection.source.startswith("opencv:color:") and detection.width >= 0.12 and detection.height >= 0.12:
+            return (
+                0.40 <= detection.x_center <= 0.60
+                and 0.45 <= detection.y_center <= 0.96
+            )
         return (
             self.WRIST_CLOSE_X_MIN <= detection.x_center <= self.WRIST_CLOSE_X_MAX
             and self.WRIST_CLOSE_MIN_Y <= detection.y_center <= self.WRIST_CLOSE_MAX_Y
             and detection.width >= 0.055
             and detection.height >= 0.055
         )
+
+    def _wrist_detection_close_attempt_allowed(self, detection: VisionDetection | None) -> bool:
+        if detection is None:
+            return False
+        if detection.confidence < self.WRIST_REFINE_CONFIDENCE or detection.area < self.WRIST_PARTIAL_COLOR_MIN_AREA:
+            return False
+        if not (
+            self.WRIST_CLOSE_ATTEMPT_X_MIN <= detection.x_center <= self.WRIST_CLOSE_ATTEMPT_X_MAX
+            and self.WRIST_CLOSE_ATTEMPT_MIN_Y <= detection.y_center <= self.WRIST_CLOSE_ATTEMPT_MAX_Y
+        ):
+            return False
+        return detection.width >= 0.045 and detection.height >= 0.045
 
     def _wrist_detection_in_gripper(self, detection: VisionDetection | None) -> bool:
         if detection is None:
@@ -1370,6 +1728,8 @@ class PickUpCube(Skill):
                 and detection.width >= 0.055
                 and detection.height >= 0.075
             )
+        if detection.source.startswith("opencv:color:") and detection.width >= 0.12 and detection.height >= 0.12:
+            return 0.25 <= detection.x_center <= 0.75 and 0.10 <= detection.y_center <= 0.88
         left = detection.x_center - detection.width / 2.0
         right = detection.x_center + detection.width / 2.0
         top = detection.y_center - detection.height / 2.0
@@ -1394,20 +1754,47 @@ class PickUpCube(Skill):
         wrist_detection = self._select_wrist_grasp_candidate(
             self.wrist_image,
             preferred_color=self._detection_color_name(target_detection),
+            allow_top_edge=True,
         )
         contact, empty, gripper_detail = self._gripper_contact_state(close_strength=close_strength)
 
-        if self._wrist_detection_in_gripper(wrist_detection) and contact:
+        wrist_cube_in_gripper = self._wrist_detection_in_gripper(wrist_detection)
+        strong_visual_hold = self._wrist_detection_strong_visual_hold(wrist_detection)
+        if wrist_cube_in_gripper and contact:
             return True, False, f"wrist_camera_cube={wrist_detection.as_dict()}; {gripper_detail}"
-        if self._wrist_detection_in_gripper(wrist_detection):
-            return False, False, f"centered_wrist_cube_without_gripper_contact={wrist_detection.as_dict()}; {gripper_detail}"
+        if strong_visual_hold:
+            return True, False, f"wrist_camera_cube_without_confirmed_contact={wrist_detection.as_dict()}; {gripper_detail}"
         if empty and wrist_detection is None:
             return False, True, gripper_detail
-        if wrist_detection is not None and wrist_detection.confidence < 0.25 and empty:
-            return False, True, f"weak_wrist_detection={wrist_detection.as_dict()}; {gripper_detail}"
+        if empty:
+            return False, True, f"empty_gripper_wrist_detection={wrist_detection.as_dict() if wrist_detection else None}; {gripper_detail}"
         if contact:
             return False, False, f"gripper_contact_without_centered_wrist_cube; wrist_detection={wrist_detection.as_dict() if wrist_detection else None}; {gripper_detail}"
         return False, False, f"wrist_detection={wrist_detection.as_dict() if wrist_detection else None}; {gripper_detail}"
+
+    def _wrist_detection_strong_visual_hold(self, detection: VisionDetection | None) -> bool:
+        if detection is None:
+            return False
+        if detection.confidence < self.WRIST_REFINE_CONFIDENCE:
+            return False
+        bottom = detection.y_center + detection.height / 2.0
+        if detection.source.startswith("opencv:color:"):
+            return (
+                0.25 <= detection.x_center <= 0.75
+                and 0.58 <= detection.y_center <= 0.93
+                and detection.width >= 0.20
+                and detection.height >= 0.20
+                and bottom >= 0.88
+            )
+        if detection.source == "opencv:wrist_color":
+            return (
+                0.38 <= detection.x_center <= 0.62
+                and detection.y_center >= 0.70
+                and detection.width >= 0.10
+                and detection.height >= 0.14
+                and bottom >= 0.90
+            )
+        return False
 
     def _gripper_contact_state(self, close_strength: float) -> tuple[bool, bool, str]:
         try:
@@ -1427,7 +1814,7 @@ class PickUpCube(Skill):
             effort = abs(float(arm_state.effort[5]))
 
         target_closed = -abs(close_strength)
-        open_like = position is not None and position >= self.GRIPPER_OPEN - 0.08
+        open_like = position is not None and position >= 0.50
         contact_position_threshold = max(target_closed + 0.065, 0.12)
         empty_position_threshold = max(target_closed + 0.035, 0.10)
         contact_by_position = position is not None and not open_like and position > contact_position_threshold
