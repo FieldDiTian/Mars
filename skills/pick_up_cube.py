@@ -27,17 +27,18 @@ class PickUpCube(Skill):
     ROLL = 0.0
     PITCH_DOWN = 1.45
     YAW_CENTER = 0.0
-    PITCH_STOW = 0.0
-    YAW_STOW = 1.57
 
     GRIPPER_OPEN = 0.85
     DEFAULT_CLOSE_STRENGTH = 0.24
 
-    START_CLEARANCE_Z = 0.22
-    START_STOW_X = 0.05
-    START_STOW_Y = 0.08
-    START_STOW_HIGH_Z = 0.24
-    START_STOW_Z = 0.11
+    START_CLEARANCE_Z = 0.25
+    SAFE_LIFT_ARM_JOINTS = [
+        1.445009902188274,
+        -1.3882526130365052,
+        1.517106999218899,
+        0.44638840927472156,
+        -0.08897088569736719,
+    ]
     PRE_GRASP_Z = 0.125
     LIFT_Z = 0.155
     MIN_GRASP_Z = 0.023
@@ -61,9 +62,10 @@ class PickUpCube(Skill):
     def guidelines(self):
         return (
             "Use to find and pick up one cube or cube-shaped block from the floor. "
-            "The cube may be any color. The skill first opens and moves the arm to "
-            "a known safe search pose, then scans by moving the base/head, aligns "
-            "to the cube, checks IK, grasps, lifts, and returns failure only "
+            "The cube may be any color. The skill first moves the arm to the "
+            "arm node's lifted joint-space home pose, then opens the gripper, "
+            "scans by moving the base/head, aligns to the cube, checks IK, "
+            "grasps, lifts, and returns failure only "
             "when the cube cannot be found, IK is unreachable, motion fails, or the "
             "post-grasp check clearly shows an empty gripper. Retry parameters: "
             "forward_offset_m shifts the grasp forward/back, lateral_offset_m shifts "
@@ -106,9 +108,9 @@ class PickUpCube(Skill):
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
 
-        self._feedback("Move arm to initial search pose")
+        self._feedback("Move arm to initial lifted search pose")
         if not self._prepare_arm_for_search():
-            return "ARM_INIT_FAILED: Could not move arm to initial search pose", SkillResult.FAILURE
+            return "ARM_INIT_FAILED: Could not move arm to initial lifted search pose", SkillResult.FAILURE
 
         self._feedback("Tilt head down to look for cube")
         self.head.set_position(self.HEAD_FLOOR_DEG)
@@ -339,32 +341,28 @@ class PickUpCube(Skill):
             self.logger.warning(f"[PickUpCube] open_gripper failed: {exc}")
 
     def _prepare_arm_for_search(self) -> bool:
-        """Open and park the arm so a random previous pose cannot block the search."""
+        """Lift into the arm node's joint-space home so wrist hardware is off the floor."""
         try:
             self.manipulation.torque_on()
         except Exception as exc:
             self.logger.warning(f"[PickUpCube] torque_on failed during arm init: {exc}")
 
+        gripper_position = self._current_gripper_position()
+        self._lift_current_pose_to_clearance(gripper_position=gripper_position)
+
+        if not self._move_to_lifted_home_pose(gripper_position=gripper_position, duration=3.0):
+            self.logger.warning("[PickUpCube] Failed to move to lifted joint home during arm init")
+            return False
+
         self._safe_open_gripper()
-
-        lifted = self._lift_current_pose_to_clearance()
-        stowed = self._move_to_search_stow_pose()
-        if stowed:
+        if self._move_to_lifted_home_pose(gripper_position=self.GRIPPER_OPEN, duration=1.0):
             time.sleep(0.4)
             return True
 
-        self.logger.warning("[PickUpCube] Cartesian stow failed; trying joint home fallback")
-        if self.manipulation.move_to_joint_positions(
-            joint_positions=[0.0, 0.0, 0.0, 0.0, 0.0, self.GRIPPER_OPEN],
-            duration=3.0,
-            blocking=True,
-        ):
-            time.sleep(0.4)
-            return True
+        self.logger.warning("[PickUpCube] Gripper-open lifted home command failed; lifted home pose was reached")
+        return True
 
-        return lifted and stowed
-
-    def _lift_current_pose_to_clearance(self) -> bool:
+    def _lift_current_pose_to_clearance(self, gripper_position: float | None) -> bool:
         ee = self.manipulation.get_current_end_effector_pose()
         if ee is None:
             self.logger.warning("[PickUpCube] No current EE pose during arm init; skipping vertical lift")
@@ -377,45 +375,38 @@ class PickUpCube(Skill):
 
         rpy = self.manipulation.get_current_orientation_rpy() or {}
         success = self.manipulation.move_to_cartesian_pose(
-            x=float(current.get("x", self.START_STOW_X)),
-            y=float(current.get("y", self.START_STOW_Y)),
+            x=float(current.get("x", 0.12)),
+            y=float(current.get("y", 0.0)),
             z=self.START_CLEARANCE_Z,
             roll=float(rpy.get("roll", self.ROLL)),
-            pitch=float(rpy.get("pitch", self.PITCH_STOW)),
-            yaw=float(rpy.get("yaw", self.YAW_STOW)),
+            pitch=float(rpy.get("pitch", self.PITCH_DOWN)),
+            yaw=float(rpy.get("yaw", self.YAW_CENTER)),
             duration=1.8,
             blocking=True,
-            gripper_position=self.GRIPPER_OPEN,
+            gripper_position=gripper_position,
         )
         if not success:
             self.logger.warning("[PickUpCube] Failed to lift current pose to clearance during arm init")
         return success
 
-    def _move_to_search_stow_pose(self) -> bool:
-        if not self.manipulation.move_to_cartesian_pose(
-            x=self.START_STOW_X,
-            y=self.START_STOW_Y,
-            z=self.START_STOW_HIGH_Z,
-            roll=self.ROLL,
-            pitch=self.PITCH_STOW,
-            yaw=self.YAW_STOW,
-            duration=1.8,
+    def _move_to_lifted_home_pose(self, gripper_position: float | None, duration: float) -> bool:
+        gripper = self.GRIPPER_OPEN if gripper_position is None else float(gripper_position)
+        return self.manipulation.move_to_joint_positions(
+            joint_positions=[*self.SAFE_LIFT_ARM_JOINTS, gripper],
+            duration=duration,
             blocking=True,
-            gripper_position=self.GRIPPER_OPEN,
-        ):
-            return False
-
-        return self.manipulation.move_to_cartesian_pose(
-            x=self.START_STOW_X,
-            y=self.START_STOW_Y,
-            z=self.START_STOW_Z,
-            roll=self.ROLL,
-            pitch=self.PITCH_STOW,
-            yaw=self.YAW_STOW,
-            duration=1.0,
-            blocking=True,
-            gripper_position=self.GRIPPER_OPEN,
         )
+
+    def _current_gripper_position(self) -> float | None:
+        try:
+            self.manipulation.spin_node_to_refresh_topics(count=10, timeout_sec=0.01)
+        except Exception:
+            pass
+
+        arm_state = getattr(self.manipulation, "_arm_state", None)
+        if arm_state is None or not getattr(arm_state, "position", None) or len(arm_state.position) < 6:
+            return None
+        return float(arm_state.position[5])
 
     def _drive_forward(self, duration: float, speed: float):
         self.mobility.send_cmd_vel(linear_x=speed, angular_z=0.0)

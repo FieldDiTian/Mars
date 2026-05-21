@@ -40,10 +40,14 @@ class DropCubeInBasket(Skill):
     SAFE_Z = 0.22
     MIN_RELEASE_Z = 0.105
     MAX_RELEASE_Z = 0.18
-    CARRY_CLEARANCE_Z = 0.22
-    CARRY_X = 0.12
-    CARRY_Y = 0.10
-    CARRY_Z = 0.22
+    CARRY_CLEARANCE_Z = 0.25
+    SAFE_CARRY_ARM_JOINTS = [
+        1.445009902188274,
+        -1.3882526130365052,
+        1.517106999218899,
+        0.44638840927472156,
+        -0.08897088569736719,
+    ]
 
     def __init__(self, logger):
         super().__init__(logger)
@@ -57,10 +61,11 @@ class DropCubeInBasket(Skill):
         return (
             "Use after pick_up_cube succeeds to put the held cube into a basket. "
             "The basket may be in a fixed area, but this skill still finds it with "
-            "the camera. It first lifts the held cube into a high carry pose, then "
-            "aligns the base, moves the arm above the basket, lowers a little, opens "
-            "the gripper, waits for the cube to fall, lifts the arm, and checks that "
-            "the cube is no longer in the gripper. Retry parameters: "
+            "the camera. It first moves the held cube into the arm node's lifted "
+            "joint-space carry pose, then aligns the base, moves the arm above the "
+            "basket, lowers a little, opens the gripper, waits for the cube to fall, "
+            "lifts the arm, and checks that the cube is no longer in the gripper. "
+            "Retry parameters: "
             "forward_offset_m and lateral_offset_m shift the drop point; "
             "basket_height_m tunes the release height; max_scan_steps controls search."
         )
@@ -100,9 +105,9 @@ class DropCubeInBasket(Skill):
             if clear_empty and not held:
                 return f"NO_CUBE_HELD: No cube is held in the gripper ({detail})", SkillResult.FAILURE
 
-        self._feedback("Move arm to carry pose")
+        self._feedback("Move arm to lifted carry pose")
         if not self._prepare_arm_for_basket_search():
-            return "ARM_INIT_FAILED: Could not move arm to carry pose", SkillResult.FAILURE
+            return "ARM_INIT_FAILED: Could not move arm to lifted carry pose", SkillResult.FAILURE
 
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.6)
@@ -320,29 +325,19 @@ class DropCubeInBasket(Skill):
         return held_by_position or held_by_effort, clear_empty and not held_by_effort, detail
 
     def _prepare_arm_for_basket_search(self) -> bool:
-        """Move a random post-pick arm pose into a stable carry pose without opening the gripper."""
+        """Move a random post-pick pose into a lifted joint-space carry pose."""
         try:
             self.manipulation.torque_on()
         except Exception as exc:
             self.logger.warning(f"[DropCubeInBasket] torque_on failed during carry init: {exc}")
 
         gripper_position = self._current_gripper_position()
-        lifted = self._lift_current_pose_to_clearance(gripper_position=gripper_position)
-        carried = self.manipulation.move_to_cartesian_pose(
-            x=self.CARRY_X,
-            y=self.CARRY_Y,
-            z=self.CARRY_Z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=1.8,
-            blocking=True,
-            gripper_position=gripper_position,
-        )
+        self._lift_current_pose_to_clearance(gripper_position=gripper_position)
+        carried = self._move_to_lifted_carry_pose(gripper_position=gripper_position, duration=3.0)
         if carried:
             time.sleep(0.4)
             return True
-        return lifted and carried
+        return False
 
     def _lift_current_pose_to_clearance(self, gripper_position: float | None) -> bool:
         ee = self.manipulation.get_current_end_effector_pose()
@@ -357,8 +352,8 @@ class DropCubeInBasket(Skill):
 
         rpy = self.manipulation.get_current_orientation_rpy() or {}
         success = self.manipulation.move_to_cartesian_pose(
-            x=float(current.get("x", self.CARRY_X)),
-            y=float(current.get("y", self.CARRY_Y)),
+            x=float(current.get("x", 0.12)),
+            y=float(current.get("y", 0.0)),
             z=self.CARRY_CLEARANCE_Z,
             roll=float(rpy.get("roll", self.ROLL)),
             pitch=float(rpy.get("pitch", self.PITCH_DOWN)),
@@ -370,6 +365,14 @@ class DropCubeInBasket(Skill):
         if not success:
             self.logger.warning("[DropCubeInBasket] Failed to lift current pose to clearance during carry init")
         return success
+
+    def _move_to_lifted_carry_pose(self, gripper_position: float | None, duration: float) -> bool:
+        gripper = 0.0 if gripper_position is None else float(gripper_position)
+        return self.manipulation.move_to_joint_positions(
+            joint_positions=[*self.SAFE_CARRY_ARM_JOINTS, gripper],
+            duration=duration,
+            blocking=True,
+        )
 
     def _current_gripper_position(self) -> float | None:
         try:
