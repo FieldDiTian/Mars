@@ -8,9 +8,19 @@ camera search and base alignment so small setup changes do not break the drop.
 
 import math
 import time
+import importlib
+import base64
+import json
+from pathlib import Path
 
 from brain_client.skill_types import Interface, InterfaceType, RobotState, RobotStateType, Skill, SkillResult
-from skills._cube_vision import VisionDetection, annotate_detection, detect_basket, detect_cube
+from skills import _cube_vision
+
+_cube_vision = importlib.reload(_cube_vision)
+VisionDetection = _cube_vision.VisionDetection
+annotate_detection = _cube_vision.annotate_detection
+detect_basket = _cube_vision.detect_wooden_basket
+detect_cube = _cube_vision.detect_cube
 
 
 class DropCubeInBasket(Skill):
@@ -34,6 +44,7 @@ class DropCubeInBasket(Skill):
     ROTATE_GAIN_RAD = 0.90
     MAX_ROTATE_STEP_RAD = 0.32
     CENTER_TOLERANCE = 0.10
+    ARM_LATERAL_ACCEPT_TOLERANCE = 0.30
     NEAR_SIZE = 0.17
     NEAR_Y = 0.60
 
@@ -41,6 +52,9 @@ class DropCubeInBasket(Skill):
     MIN_RELEASE_Z = 0.105
     MAX_RELEASE_Z = 0.18
     CARRY_CLEARANCE_Z = 0.25
+    DEBUG_ROOT = Path("/tmp/drop_cube_in_basket_debug")
+    DEBUG_KEEP_RUNS = 6
+    BASE_CMD_INTERVAL_S = 0.08
     SAFE_CARRY_ARM_JOINTS = [
         1.445009902188274,
         -1.3882526130365052,
@@ -52,6 +66,8 @@ class DropCubeInBasket(Skill):
     def __init__(self, logger):
         super().__init__(logger)
         self._cancelled = False
+        self._debug_run_dir: Path | None = None
+        self._debug_snapshot_index = 0
 
     @property
     def name(self):
@@ -84,7 +100,7 @@ class DropCubeInBasket(Skill):
         basket_height_m: float = 0.08,
         max_scan_steps: int = 10,
         require_grasp: bool = True,
-        strict_verification: bool = False,
+        strict_verification: bool = True,
     ):
         """Drop the currently held cube into a basket.
 
@@ -97,30 +113,42 @@ class DropCubeInBasket(Skill):
             strict_verification: If True, uncertain post-drop verification is failure.
         """
         self._cancelled = False
+        self._start_debug_run()
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
+
+        if self._debug_run_dir is not None:
+            self._feedback(f"Debug snapshots: {self._debug_run_dir}")
 
         if require_grasp:
             held, clear_empty, detail = self._holding_state()
             if clear_empty and not held:
+                self._save_debug_snapshot("no_cube_held")
                 return f"NO_CUBE_HELD: No cube is held in the gripper ({detail})", SkillResult.FAILURE
 
         self._feedback("Move arm to lifted carry pose")
         if not self._prepare_arm_for_basket_search():
+            self._save_debug_snapshot("arm_init_failed")
             return "ARM_INIT_FAILED: Could not move arm to lifted carry pose", SkillResult.FAILURE
+        self._save_debug_snapshot("lifted_carry_pose")
 
+        previous_main = self.main_image
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.6)
+        self._wait_for_fresh_image("main_image", previous_main, timeout_s=1.0)
+        self._save_debug_snapshot("fresh_main_before_basket_detection")
 
         self._feedback("Find basket")
         detection = self._find_and_align_basket(max_scan_steps=max(1, int(max_scan_steps)))
         if self._cancelled:
             return "Drop cube cancelled", SkillResult.CANCELLED
         if detection is None:
+            self._save_debug_snapshot("basket_not_found")
             return "BASKET_NOT_FOUND: No basket detected", SkillResult.FAILURE
 
         annotated = annotate_detection(self.main_image, detection)
         self._feedback(f"Basket detected: {detection.as_dict()}", annotated)
+        self._save_debug_snapshot("basket_detected", basket_detection=detection)
 
         x, y, release_z = self._estimate_drop_pose(
             detection=detection,
@@ -130,8 +158,11 @@ class DropCubeInBasket(Skill):
         )
         above_z = max(self.SAFE_Z, release_z + 0.075)
         self.logger.info(f"[DropCubeInBasket] estimated pose x={x:.3f}, y={y:.3f}, release_z={release_z:.3f}")
+        target_pose = {"x": x, "y": y, "release_z": release_z, "above_z": above_z}
+        self._save_debug_snapshot("estimated_drop_pose", basket_detection=detection, target_pose=target_pose)
 
         if not self._pose_is_reachable(x, y, above_z) or not self._pose_is_reachable(x, y, release_z):
+            self._save_debug_snapshot("ik_failed", basket_detection=detection, target_pose=target_pose)
             return f"IK_FAILED: Estimated basket pose is unreachable x={x:.3f}, y={y:.3f}, z={release_z:.3f}", SkillResult.FAILURE
 
         self._feedback("Move arm above basket")
@@ -145,7 +176,9 @@ class DropCubeInBasket(Skill):
             duration=2.0,
             blocking=True,
         ):
+            self._save_debug_snapshot("move_above_basket_failed", basket_detection=detection, target_pose=target_pose)
             return "MOVE_FAILED: Could not move above basket", SkillResult.FAILURE
+        self._save_debug_snapshot("above_basket", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Lower slightly")
         if not self.manipulation.move_to_cartesian_pose(
@@ -158,27 +191,46 @@ class DropCubeInBasket(Skill):
             duration=1.0,
             blocking=True,
         ):
+            self._save_debug_snapshot("lower_to_release_failed", basket_detection=detection, target_pose=target_pose)
             return "MOVE_FAILED: Could not lower to release height", SkillResult.FAILURE
+        self._save_debug_snapshot("at_release_height_before_open", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Open gripper")
         opened = self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.7, blocking=True)
+        opened_at_pose = self.manipulation.move_to_cartesian_pose(
+            x=x,
+            y=y,
+            z=release_z,
+            roll=self.ROLL,
+            pitch=self.PITCH_DOWN,
+            yaw=self.YAW_CENTER,
+            duration=0.7,
+            blocking=True,
+            gripper_position=self.GRIPPER_OPEN_POSITION,
+        )
+        opened = opened or opened_at_pose
         if not opened:
-            opened = self.manipulation.move_to_cartesian_pose(
+            self._save_debug_snapshot("gripper_open_failed", basket_detection=detection, target_pose=target_pose)
+            return "GRIPPER_FAILED: Gripper open failed", SkillResult.FAILURE
+        held_after_open, _, open_detail = self._holding_state()
+        if held_after_open:
+            self._feedback(f"Open gripper retry: {open_detail}")
+            self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=1.0, blocking=True)
+            self.manipulation.move_to_cartesian_pose(
                 x=x,
                 y=y,
                 z=release_z,
                 roll=self.ROLL,
                 pitch=self.PITCH_DOWN,
                 yaw=self.YAW_CENTER,
-                duration=0.7,
+                duration=0.8,
                 blocking=True,
                 gripper_position=self.GRIPPER_OPEN_POSITION,
             )
-        if not opened:
-            return "GRIPPER_FAILED: Gripper open failed", SkillResult.FAILURE
 
         self._feedback("Wait for cube to drop")
         time.sleep(0.9)
+        self._save_debug_snapshot("after_open_wait", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Lift arm")
         if not self.manipulation.move_to_cartesian_pose(
@@ -192,10 +244,13 @@ class DropCubeInBasket(Skill):
             blocking=True,
             gripper_position=self.GRIPPER_OPEN_POSITION,
         ):
+            self._save_debug_snapshot("lift_after_release_failed", basket_detection=detection, target_pose=target_pose)
             return "MOVE_FAILED: Lift after release failed", SkillResult.FAILURE
+        self._save_debug_snapshot("after_release_lift", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Check whether cube left gripper and is in basket area")
         verified, clear_still_held, detail = self._verify_drop()
+        self._save_debug_snapshot("verify_drop", basket_detection=detection, target_pose=target_pose)
         if verified:
             return f"DROP_SUCCESS: Cube released into basket area ({detail})", SkillResult.SUCCESS
         if clear_still_held:
@@ -216,34 +271,156 @@ class DropCubeInBasket(Skill):
         self.logger.info(f"[DropCubeInBasket] {message}")
         self._send_feedback(message, image_b64)
 
+    def _wait_for_fresh_image(self, attr_name: str, previous_b64: str | None, timeout_s: float = 1.0) -> str | None:
+        deadline = time.time() + timeout_s
+        latest = getattr(self, attr_name, None)
+        while time.time() < deadline:
+            latest = getattr(self, attr_name, None)
+            if latest and (previous_b64 is None or latest != previous_b64):
+                return latest
+            time.sleep(0.05)
+        if latest:
+            self.logger.warning(f"[DropCubeInBasket] using latest {attr_name}; frame did not visibly change before timeout")
+        return latest
+
+    def _start_debug_run(self):
+        self._debug_snapshot_index = 0
+        self._cleanup_debug_runs()
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        millis = int((time.time() % 1.0) * 1000)
+        self._debug_run_dir = self.DEBUG_ROOT / f"{stamp}_{millis:03d}"
+        try:
+            self._debug_run_dir.mkdir(parents=True, exist_ok=False)
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] could not create debug directory: {exc}")
+            self._debug_run_dir = None
+
+    def _cleanup_debug_runs(self):
+        try:
+            if not self.DEBUG_ROOT.exists():
+                return
+            runs = sorted(
+                [path for path in self.DEBUG_ROOT.iterdir() if path.is_dir()],
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+            keep_existing = max(0, self.DEBUG_KEEP_RUNS - 1)
+            for old_run in runs[keep_existing:]:
+                import shutil
+
+                shutil.rmtree(old_run, ignore_errors=True)
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] debug cleanup failed: {exc}")
+
+    def _save_debug_snapshot(
+        self,
+        stage: str,
+        basket_detection: VisionDetection | None = None,
+        target_pose: dict[str, float] | None = None,
+    ) -> Path | None:
+        if self._debug_run_dir is None:
+            return None
+        try:
+            self._debug_snapshot_index += 1
+            safe_stage = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in stage.lower())
+            prefix = f"{self._debug_snapshot_index:02d}_{safe_stage[:48]}"
+            current_basket = detect_basket(self.main_image)
+            current_wrist_cube = detect_cube(self.wrist_image)
+            images = {
+                "main": self._write_b64_image(f"{prefix}_main.jpg", self.main_image),
+                "wrist": self._write_b64_image(f"{prefix}_wrist.jpg", self.wrist_image),
+                "main_basket_detected": self._write_b64_image(
+                    f"{prefix}_main_basket_detected.jpg",
+                    annotate_detection(self.main_image, current_basket),
+                ),
+                "wrist_cube_detected": self._write_b64_image(
+                    f"{prefix}_wrist_cube_detected.jpg",
+                    annotate_detection(self.wrist_image, current_wrist_cube),
+                ),
+            }
+            metadata = {
+                "stage": stage,
+                "timestamp": time.time(),
+                "target_basket_detection": basket_detection.as_dict() if basket_detection else None,
+                "current_basket_detection": current_basket.as_dict() if current_basket else None,
+                "current_wrist_cube_detection": current_wrist_cube.as_dict() if current_wrist_cube else None,
+                "target_pose": target_pose,
+                "images": {name: str(path) for name, path in images.items() if path is not None},
+                "arm_state": self._arm_state_snapshot(),
+            }
+            metadata_path = self._debug_run_dir / f"{prefix}.json"
+            metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
+            self.logger.info(f"[DropCubeInBasket] saved debug snapshot {metadata_path}")
+            return metadata_path
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] failed to save debug snapshot '{stage}': {exc}")
+            return None
+
+    def _write_b64_image(self, filename: str, image_b64: str | None) -> Path | None:
+        if self._debug_run_dir is None or not image_b64:
+            return None
+        try:
+            path = self._debug_run_dir / filename
+            path.write_bytes(base64.b64decode(image_b64))
+            return path
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] failed to write debug image {filename}: {exc}")
+            return None
+
+    def _arm_state_snapshot(self) -> dict[str, list[float] | list[str]] | None:
+        arm_state = getattr(self.manipulation, "_arm_state", None)
+        if arm_state is None:
+            return None
+
+        snapshot: dict[str, list[float] | list[str]] = {}
+        names = list(getattr(arm_state, "name", []) or [])
+        if names:
+            snapshot["name"] = [str(name) for name in names]
+        for field in ("position", "velocity", "effort"):
+            values = getattr(arm_state, field, None)
+            if values is not None:
+                snapshot[field] = [float(value) for value in values]
+        return snapshot
+
     def _find_and_align_basket(self, max_scan_steps: int) -> VisionDetection | None:
         detection = None
         scans = 0
         align_steps = 0
 
         while scans < max_scan_steps and not self._cancelled:
+            previous_main = self.main_image
+            self._wait_for_fresh_image("main_image", previous_main, timeout_s=0.45)
             detection = detect_basket(self.main_image)
             if detection is None or detection.confidence < 0.34:
                 self._feedback(f"Find basket: scan direction {scans + 1}/{max_scan_steps}")
-                if not self.mobility.rotate(self.SEARCH_ROTATION_RAD):
-                    self._turn_base(angular_z=0.35, duration=0.75)
+                self._save_debug_snapshot(f"scan_{scans + 1}_basket_not_visible")
+                self._turn_base(angular_z=0.35, duration=0.75)
                 scans += 1
                 time.sleep(0.35)
                 continue
 
+            annotated = annotate_detection(self.main_image, detection)
+            self._feedback(f"Fresh basket candidate: {detection.as_dict()}", annotated)
+            self._save_debug_snapshot(f"scan_{scans + 1}_basket_candidate", basket_detection=detection)
             centered = abs(detection.x_error) <= self.CENTER_TOLERANCE
             close_enough = max(detection.width, detection.height) >= self.NEAR_SIZE or detection.y_center >= self.NEAR_Y
-            if centered and close_enough:
+            within_arm_lateral_reach = (
+                detection.source == "opencv:wood"
+                and close_enough
+                and abs(detection.x_error) <= self.ARM_LATERAL_ACCEPT_TOLERANCE
+            )
+            if close_enough and (centered or within_arm_lateral_reach):
                 return detection
 
             if not centered:
                 angle = -max(-self.MAX_ROTATE_STEP_RAD, min(self.MAX_ROTATE_STEP_RAD, detection.x_error * self.ROTATE_GAIN_RAD))
                 self._feedback(f"Align base to basket: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
-                if not self.mobility.rotate(angle):
-                    self._turn_base(angular_z=0.35 if angle > 0 else -0.35, duration=min(0.8, abs(angle) / 0.35 + 0.15))
+                self._save_debug_snapshot(f"scan_{scans + 1}_align_base_to_basket", basket_detection=detection)
+                self._turn_base(angular_z=0.35 if angle > 0 else -0.35, duration=min(0.8, abs(angle) / 0.35 + 0.15))
                 time.sleep(0.35)
             elif not close_enough:
                 self._feedback("Move closer to basket")
+                self._save_debug_snapshot(f"scan_{scans + 1}_approach_basket", basket_detection=detection)
                 self._drive_forward(duration=0.55, speed=0.08)
                 time.sleep(0.35)
 
@@ -251,7 +428,7 @@ class DropCubeInBasket(Skill):
             if align_steps >= max_scan_steps:
                 break
 
-        return detection
+        return None
 
     def _estimate_drop_pose(
         self,
@@ -266,7 +443,16 @@ class DropCubeInBasket(Skill):
         x = 0.50 * x_from_size + 0.50 * x_from_y + forward_offset_m
         x = max(0.18, min(0.36, x))
 
-        y = (0.5 - detection.x_center) * 0.24 + lateral_offset_m
+        effective_x_center = detection.x_center
+        if detection.source == "opencv:wood":
+            left = detection.x_center - detection.width / 2.0
+            right = detection.x_center + detection.width / 2.0
+            if right >= 0.97 and detection.width >= 0.25:
+                effective_x_center -= detection.width * 0.18
+            elif left <= 0.03 and detection.width >= 0.20:
+                effective_x_center += detection.width * 0.08
+
+        y = (0.5 - effective_x_center) * 0.24 + lateral_offset_m
         y = max(-0.14, min(0.14, y))
 
         basket_height_m = max(0.02, min(0.16, basket_height_m))
@@ -287,19 +473,46 @@ class DropCubeInBasket(Skill):
         return bool(joints)
 
     def _verify_drop(self) -> tuple[bool, bool, str]:
+        previous_main = self.main_image
+        previous_wrist = self.wrist_image
         time.sleep(0.5)
+        self._wait_for_fresh_image("main_image", previous_main, timeout_s=0.8)
+        self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
         wrist_cube = detect_cube(self.wrist_image)
         basket = detect_basket(self.main_image)
         held, clear_empty, gripper_detail = self._holding_state()
 
-        if not held and (wrist_cube is None or wrist_cube.confidence < 0.25):
+        basket_visible = basket is not None and basket.confidence >= 0.34
+        wrist_cube_in_gripper = (
+            wrist_cube is not None
+            and wrist_cube.confidence >= 0.35
+            and self._wrist_cube_in_gripper(wrist_cube)
+        )
+        wrist_clear = wrist_cube is None or wrist_cube.confidence < 0.25 or not wrist_cube_in_gripper
+        if basket_visible and wrist_clear and (not held or clear_empty):
             basket_detail = basket.as_dict() if basket else None
-            return True, False, f"gripper_empty=True; basket={basket_detail}; {gripper_detail}"
-        if held and wrist_cube is not None and wrist_cube.confidence >= 0.35:
+            return True, False, f"gripper_empty_or_clear=True; basket={basket_detail}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
+        if basket_visible and wrist_clear:
+            return True, False, f"wrist_clear_from_gripper=True; basket={basket.as_dict() if basket else None}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
+        if held and wrist_cube_in_gripper:
             return False, True, f"wrist_cube={wrist_cube.as_dict()}; {gripper_detail}"
-        if clear_empty:
+        if basket_visible and clear_empty:
             return True, False, f"gripper_clear_empty=True; basket={basket.as_dict() if basket else None}; {gripper_detail}"
         return False, False, f"wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
+
+    def _wrist_cube_in_gripper(self, detection: VisionDetection) -> bool:
+        left = detection.x_center - detection.width / 2.0
+        right = detection.x_center + detection.width / 2.0
+        top = detection.y_center - detection.height / 2.0
+        bottom = detection.y_center + detection.height / 2.0
+        return (
+            0.35 <= detection.x_center <= 0.65
+            and 0.45 <= detection.y_center <= 0.92
+            and left > 0.03
+            and right < 0.97
+            and top > 0.14
+            and bottom < 0.99
+        )
 
     def _holding_state(self) -> tuple[bool, bool, str]:
         try:
@@ -318,9 +531,10 @@ class DropCubeInBasket(Skill):
         if getattr(arm_state, "effort", None) and len(arm_state.effort) >= 6:
             effort = abs(float(arm_state.effort[5]))
 
+        open_like = position is not None and position > 0.35
         held_by_position = position is not None and position < 0.08
-        clear_empty = position is not None and position > 0.35
-        held_by_effort = effort is not None and effort >= 8.0
+        clear_empty = bool(open_like)
+        held_by_effort = effort is not None and effort >= 8.0 and not open_like
         detail = f"gripper_position={position}, gripper_effort={effort}"
         return held_by_position or held_by_effort, clear_empty and not held_by_effort, detail
 
@@ -386,13 +600,16 @@ class DropCubeInBasket(Skill):
         return float(arm_state.position[5])
 
     def _drive_forward(self, duration: float, speed: float):
-        self.mobility.send_cmd_vel(linear_x=speed, angular_z=0.0)
-        time.sleep(duration)
-        self._stop_base()
+        self._drive_base(linear_x=abs(speed), angular_z=0.0, duration=duration)
 
     def _turn_base(self, angular_z: float, duration: float):
-        self.mobility.send_cmd_vel(linear_x=0.0, angular_z=angular_z)
-        time.sleep(duration)
+        self._drive_base(linear_x=0.0, angular_z=angular_z, duration=duration)
+
+    def _drive_base(self, linear_x: float, angular_z: float, duration: float):
+        deadline = time.time() + max(0.0, duration)
+        while time.time() < deadline and not self._cancelled:
+            self.mobility.send_cmd_vel(linear_x=linear_x, angular_z=angular_z)
+            time.sleep(self.BASE_CMD_INTERVAL_S)
         self._stop_base()
 
     def _stop_base(self):

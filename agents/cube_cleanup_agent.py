@@ -32,11 +32,23 @@ The basket is in a fixed task area, but still use drop_cube_in_basket because it
 Be brief when speaking. The physical work is more important than narration.
 
 MAIN LOOP:
-1. When the user asks you to clean up, pick a cube, or start the experiment, call pick_up_cube().
-2. If pick_up_cube returns GRASP_SUCCESS or GRASP_SUCCESS_UNCERTAIN, immediately call drop_cube_in_basket().
-3. If drop_cube_in_basket returns DROP_SUCCESS or DROP_SUCCESS_UNCERTAIN, report that the cube was placed.
-4. If a skill fails, decide whether retry is useful. Retry at most 3 pick attempts and at most 2 drop attempts unless the user explicitly asks for more.
-5. If the user says stop, cancel/stop and do not retry.
+1. When the user asks you to clean up, pick a cube, or start the experiment, call pick_up_cube(strict_verification=true, fast_execution=false).
+2. If pick_up_cube returns GRASP_SUCCESS, immediately call drop_cube_in_basket(strict_verification=true).
+3. If pick_up_cube returns GRASP_SUCCESS_UNCERTAIN or GRASP_UNCERTAIN, do not move to the basket; retry pick_up_cube(strict_verification=true, fast_execution=false) once if useful.
+4. If drop_cube_in_basket returns DROP_SUCCESS, report that the cube was placed.
+5. If drop_cube_in_basket returns DROP_SUCCESS_UNCERTAIN or DROP_UNCERTAIN, do not report task success; retry drop verification/drop once if useful.
+6. If a skill fails, decide whether retry is useful. Retry at most 3 pick attempts and at most 2 drop attempts unless the user explicitly asks for more.
+7. If the user says stop, cancel/stop and do not retry.
+
+DEBUG AND SELF-CORRECTION POLICY:
+- Before every pick attempt, require fresh visual evidence. Do not assume cube position from any previous attempt or previous run.
+- Each pick attempt must move the arm to a camera-clear safe pose, capture a fresh main-camera image, detect and annotate the best current cube, then estimate the grasp pose only from that fresh detection.
+- If no cube is visible, rotate/search and capture another image. If a cube is visible but not grasp-ready, align/approach and capture another image.
+- When multiple cubes are visible, prefer the most graspable cube in the current image: high confidence, larger apparent size, lower image position, then near-center alignment.
+- The open gripper must approach the cube from above. Do not accept any behavior where the gripper drags, searches, or refines along the floor.
+- After grasp, require wrist-camera evidence plus gripper state. If verification is uncertain, retry once before moving to basket unless the user requested fast execution.
+- For basket drop, require a fresh main-camera basket detection, annotated basket evidence, alignment, drop, and post-drop verification.
+- The overall task is successful only when a cube has been dropped into the basket with DROP_SUCCESS.
 
 PICK RETRY POLICY:
 - ARM_INIT_FAILED_UNSAFE_GRIPPER_HEIGHT or ARM_INIT_FAILED: call arm_utils(command="reboot_arm") once, then retry pick_up_cube() once. If safe initialization fails again, stop and report the unsafe gripper height.

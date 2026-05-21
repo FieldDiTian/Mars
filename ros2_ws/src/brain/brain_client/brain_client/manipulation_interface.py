@@ -8,6 +8,7 @@ This interface allows skills to:
 3. Get current end-effector pose (forward kinematics)
 """
 
+import math
 import time
 
 import rclpy
@@ -231,6 +232,7 @@ class ManipulationInterface:
             List of joint angles in radians, or None if IK fails
         """
         # Clear previous solution
+        self.spin_node_to_refresh_topics(count=3, timeout_sec=0.001)
         self._ik_solution = None
         self._ik_solution_fk = None
 
@@ -251,7 +253,16 @@ class ManipulationInterface:
         while time.time() - start_time < timeout:
             self.spin_node_to_refresh_topics(count=1, timeout_sec=0.01)
 
-            if self._ik_solution is not None:
+            if self._ik_solution is not None and self._ik_solution_fk is not None:
+                if not self._ik_solution_matches_target(x=x, y=y, z=z):
+                    self.logger.warning(
+                        "[ManipulationInterface] Ignoring stale/mismatched IK solution "
+                        f"for target ({x:.4f}, {y:.4f}, {z:.4f})"
+                    )
+                    self._ik_solution = None
+                    self._ik_solution_fk = None
+                    iteration += 1
+                    continue
                 joint_positions = list(self._ik_solution.position)
 
                 # Validate that we received a non-empty solution
@@ -265,6 +276,20 @@ class ManipulationInterface:
 
         self.logger.error(f"[ManipulationInterface] IK solution timeout after {timeout}s ({iteration} iterations)")
         return None
+
+    def _ik_solution_matches_target(self, x: float, y: float, z: float) -> bool:
+        if self._ik_solution is None or self._ik_solution_fk is None:
+            return False
+        solution_stamp = self._ik_solution.header.stamp
+        fk_stamp = self._ik_solution_fk.header.stamp
+        if (
+            solution_stamp.sec != fk_stamp.sec
+            or solution_stamp.nanosec != fk_stamp.nanosec
+        ):
+            return False
+        pos = self._ik_solution_fk.pose.position
+        error = math.sqrt((pos.x - x) ** 2 + (pos.y - y) ** 2 + (pos.z - z) ** 2)
+        return error <= 0.0015
 
     def move_to_joint_positions(self, joint_positions: list[float], duration: int = 3, blocking: bool = False) -> bool:
         """
