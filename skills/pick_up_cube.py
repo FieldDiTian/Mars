@@ -31,14 +31,10 @@ class PickUpCube(Skill):
     GRIPPER_OPEN = 0.85
     DEFAULT_CLOSE_STRENGTH = 0.24
 
-    START_CLEARANCE_Z = 0.25
-    SAFE_LIFT_ARM_JOINTS = [
-        1.445009902188274,
-        -1.3882526130365052,
-        1.517106999218899,
-        0.44638840927472156,
-        -0.08897088569736719,
-    ]
+    SAFE_INITIAL_ARM_JOINTS = [1.4, 0.0, 0.0, 0.0, 0.0]
+    MIN_SAFE_DISTAL_HEIGHT_M = 0.12
+    SAFE_INITIAL_JOINT_TOLERANCE_RAD = 0.18
+    SAFE_INITIAL_VERIFY_TIMEOUT_S = 5.0
     PRE_GRASP_Z = 0.125
     LIFT_Z = 0.155
     MIN_GRASP_Z = 0.023
@@ -62,9 +58,10 @@ class PickUpCube(Skill):
     def guidelines(self):
         return (
             "Use to find and pick up one cube or cube-shaped block from the floor. "
-            "The cube may be any color. The skill first moves the arm to the "
-            "arm node's lifted joint-space home pose, then opens the gripper, "
-            "scans by moving the base/head, aligns to the cube, checks IK, "
+            "The cube may be any color. The skill first moves the arm to a "
+            "verified high joint-space initial pose, then opens the gripper, "
+            "verifies the distal arm hardware is off the floor, scans by "
+            "moving the base/head, aligns to the cube, checks IK, "
             "grasps, lifts, and returns failure only "
             "when the cube cannot be found, IK is unreachable, motion fails, or the "
             "post-grasp check clearly shows an empty gripper. Retry parameters: "
@@ -108,9 +105,10 @@ class PickUpCube(Skill):
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
 
-        self._feedback("Move arm to initial lifted search pose")
-        if not self._prepare_arm_for_search():
-            return "ARM_INIT_FAILED: Could not move arm to initial lifted search pose", SkillResult.FAILURE
+        self._feedback("Move gripper to safe lifted initial pose")
+        safe_initial, safe_detail = self.move_to_safe_initial_pose()
+        if not safe_initial:
+            return f"ARM_INIT_FAILED_UNSAFE_GRIPPER_HEIGHT: {safe_detail}", SkillResult.FAILURE
 
         self._feedback("Tilt head down to look for cube")
         self.head.set_position(self.HEAD_FLOOR_DEG)
@@ -333,80 +331,244 @@ class PickUpCube(Skill):
         detail = f"gripper_position={position}, gripper_effort={effort}, target={target_closed:.3f}"
         return contact_by_position or contact_by_effort, empty_by_position and not contact_by_effort, detail
 
-    def _safe_open_gripper(self):
-        try:
-            if not self.manipulation.open_gripper(percent=100.0, duration=0.7, blocking=True):
-                self.logger.warning("[PickUpCube] open_gripper returned false; continuing with pose gripper_position")
-        except Exception as exc:
-            self.logger.warning(f"[PickUpCube] open_gripper failed: {exc}")
-
-    def _prepare_arm_for_search(self) -> bool:
-        """Lift into the arm node's joint-space home so wrist hardware is off the floor."""
+    def move_to_safe_initial_pose(self) -> tuple[bool, str]:
+        """Move to a verified lifted search pose before any vision or planning."""
+        self._stop_base()
         try:
             self.manipulation.torque_on()
         except Exception as exc:
             self.logger.warning(f"[PickUpCube] torque_on failed during arm init: {exc}")
 
-        gripper_position = self._current_gripper_position()
-        self._lift_current_pose_to_clearance(gripper_position=gripper_position)
+        current = self._current_joint_positions()
+        if current is None:
+            return False, "no_arm_state"
 
-        if not self._move_to_lifted_home_pose(gripper_position=gripper_position, duration=3.0):
-            self.logger.warning("[PickUpCube] Failed to move to lifted joint home during arm init")
-            return False
+        # Lift shoulder/elbow/wrist first while preserving joint1. This avoids
+        # sweeping the gripper sideways while it may still be near the floor.
+        current_gripper = current[5]
+        lift_target = [current[0], 0.0, 0.0, 0.0, 0.0, current_gripper]
+        if not self._send_joint_target(lift_target, duration=3.0):
+            return False, "failed_to_send_vertical_lift_joint_target"
 
-        self._safe_open_gripper()
-        if self._move_to_lifted_home_pose(gripper_position=self.GRIPPER_OPEN, duration=1.0):
-            time.sleep(0.4)
-            return True
-
-        self.logger.warning("[PickUpCube] Gripper-open lifted home command failed; lifted home pose was reached")
-        return True
-
-    def _lift_current_pose_to_clearance(self, gripper_position: float | None) -> bool:
-        ee = self.manipulation.get_current_end_effector_pose()
-        if ee is None:
-            self.logger.warning("[PickUpCube] No current EE pose during arm init; skipping vertical lift")
-            return True
-
-        current = ee.get("position", {})
-        cur_z = float(current.get("z", 0.0))
-        if cur_z >= self.START_CLEARANCE_Z:
-            return True
-
-        rpy = self.manipulation.get_current_orientation_rpy() or {}
-        success = self.manipulation.move_to_cartesian_pose(
-            x=float(current.get("x", 0.12)),
-            y=float(current.get("y", 0.0)),
-            z=self.START_CLEARANCE_Z,
-            roll=float(rpy.get("roll", self.ROLL)),
-            pitch=float(rpy.get("pitch", self.PITCH_DOWN)),
-            yaw=float(rpy.get("yaw", self.YAW_CENTER)),
-            duration=1.8,
-            blocking=True,
-            gripper_position=gripper_position,
+        lifted, lift_detail = self._wait_until_safe_initial_pose(
+            target_arm_joints=lift_target[:5],
+            timeout_s=self.SAFE_INITIAL_VERIFY_TIMEOUT_S,
         )
-        if not success:
-            self.logger.warning("[PickUpCube] Failed to lift current pose to clearance during arm init")
-        return success
+        if not lifted:
+            return False, f"vertical_lift_not_safe; {lift_detail}"
 
-    def _move_to_lifted_home_pose(self, gripper_position: float | None, duration: float) -> bool:
-        gripper = self.GRIPPER_OPEN if gripper_position is None else float(gripper_position)
+        search_target = [*self.SAFE_INITIAL_ARM_JOINTS, current_gripper]
+        if not self._send_joint_target(search_target, duration=2.0):
+            return False, "failed_to_send_safe_search_joint_target"
+
+        positioned, position_detail = self._wait_until_safe_initial_pose(
+            target_arm_joints=search_target[:5],
+            timeout_s=self.SAFE_INITIAL_VERIFY_TIMEOUT_S,
+        )
+        if not positioned:
+            return False, f"safe_search_pose_not_reached; {position_detail}"
+
+        open_target = [*self.SAFE_INITIAL_ARM_JOINTS, self.GRIPPER_OPEN]
+        if not self._send_joint_target(open_target, duration=1.0):
+            return False, "failed_to_send_safe_gripper_open_target"
+
+        opened_safe, opened_detail = self._wait_until_safe_initial_pose(
+            target_arm_joints=open_target[:5],
+            timeout_s=2.0,
+        )
+        if not opened_safe:
+            return False, f"safe_pose_lost_after_gripper_open; {opened_detail}"
+
+        held_safe, held_detail = self._hold_safe_initial_pose(
+            target_arm_joints=open_target[:5],
+            duration_s=1.0,
+        )
+        if not held_safe:
+            return False, f"safe_pose_lost_while_opening_gripper; {held_detail}"
+        return True, held_detail
+
+    def _send_joint_target(self, joint_positions: list[float], duration: float) -> bool:
         return self.manipulation.move_to_joint_positions(
-            joint_positions=[*self.SAFE_LIFT_ARM_JOINTS, gripper],
+            joint_positions=joint_positions,
             duration=duration,
-            blocking=True,
+            blocking=False,
         )
 
-    def _current_gripper_position(self) -> float | None:
+    def _wait_until_safe_initial_pose(self, target_arm_joints: list[float], timeout_s: float) -> tuple[bool, str]:
+        deadline = time.time() + timeout_s
+        last_detail = "not_checked"
+        while time.time() < deadline and not self._cancelled:
+            safe, detail = self._verify_safe_initial_pose(target_arm_joints=target_arm_joints)
+            if safe:
+                return True, detail
+            last_detail = detail
+            time.sleep(0.1)
+        return False, last_detail
+
+    def _hold_safe_initial_pose(self, target_arm_joints: list[float], duration_s: float) -> tuple[bool, str]:
+        deadline = time.time() + duration_s
+        detail = "not_checked"
+        while time.time() < deadline and not self._cancelled:
+            safe, detail = self._verify_safe_initial_pose(target_arm_joints=target_arm_joints)
+            if not safe:
+                return False, detail
+            time.sleep(0.1)
+        return True, detail
+
+    def _verify_safe_initial_pose(self, target_arm_joints: list[float]) -> tuple[bool, str]:
+        joints = self._current_joint_positions()
+        if joints is None:
+            return False, "no_arm_state"
+
+        arm_errors = [abs(joints[i] - target_arm_joints[i]) for i in range(5)]
+        max_error = max(arm_errors)
+        if max_error > self.SAFE_INITIAL_JOINT_TOLERANCE_RAD:
+            return (
+                False,
+                f"joint_target_not_reached max_arm_error={max_error:.3f} "
+                f"current_arm_joints={[round(v, 3) for v in joints[:5]]}",
+            )
+
+        heights = self._distal_component_heights(joints)
+        unsafe = {name: height for name, height in heights.items() if height < self.MIN_SAFE_DISTAL_HEIGHT_M}
+        if unsafe:
+            return (
+                False,
+                f"unsafe_distal_heights min_required={self.MIN_SAFE_DISTAL_HEIGHT_M:.3f} "
+                f"heights={self._format_heights(heights)}",
+            )
+
+        return True, f"safe_distal_heights={self._format_heights(heights)}"
+
+    def _current_joint_positions(self) -> list[float] | None:
         try:
             self.manipulation.spin_node_to_refresh_topics(count=10, timeout_sec=0.01)
         except Exception:
             pass
 
         arm_state = getattr(self.manipulation, "_arm_state", None)
-        if arm_state is None or not getattr(arm_state, "position", None) or len(arm_state.position) < 6:
+        if arm_state is None or not getattr(arm_state, "position", None):
             return None
-        return float(arm_state.position[5])
+
+        positions = list(arm_state.position)
+        names = list(getattr(arm_state, "name", []) or [])
+        joint_names = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+        if names and all(name in names for name in joint_names):
+            return [float(positions[names.index(name)]) for name in joint_names]
+        if len(positions) >= 6:
+            return [float(value) for value in positions[:6]]
+        return None
+
+    def _distal_component_heights(self, joints: list[float]) -> dict[str, float]:
+        frames = self._fk_frames(joints)
+        return {
+            "joint5_origin": frames["link5"][2][3],
+            "joint6_left_origin": frames["link61"][2][3],
+            "joint6_right_origin": frames["link62"][2][3],
+            "wrist_camera_origin": frames["arm_camera_link"][2][3],
+            "ee_origin": frames["ee_link"][2][3],
+            "link5_collision_min": self._box_min_z(frames["link5"], (0.027, 0.0, 0.031), (0.054, 0.044, 0.093)),
+            "left_gripper_collision_min": self._box_min_z(frames["link61"], (0.024, 0.0, 0.0), (0.048, 0.016, 0.0389)),
+            "right_gripper_collision_min": self._box_min_z(frames["link62"], (0.024, 0.0, 0.0), (0.048, 0.016, 0.0389)),
+        }
+
+    def _fk_frames(self, joints: list[float]) -> dict[str, list[list[float]]]:
+        q1, q2, q3, q4, q5, q6 = joints[:6]
+        transform = self._identity_matrix()
+        transform = self._matmul(transform, self._translation(0.086, -0.05285, 0.04025))
+        transform = self._matmul(transform, self._rotation((0.0, 0.0, 1.0), q1))
+
+        transform = self._matmul(transform, self._translation(0.0, 0.0, 0.04425))
+        transform = self._matmul(transform, self._rotation((0.0, 1.0, 0.0), q2))
+
+        transform = self._matmul(transform, self._translation(0.02825, 0.0, 0.12125))
+        transform = self._matmul(transform, self._rotation((0.0, 1.0, 0.0), q3))
+
+        transform = self._matmul(transform, self._translation(0.1375, 0.0, 0.0045))
+        transform = self._matmul(transform, self._rotation((0.0, 1.0, 0.0), q4))
+
+        link5 = self._matmul(transform, self._translation(0.019, 0.0, 0.0))
+        link5 = self._matmul(link5, self._rotation((1.0, 0.0, 0.0), q5))
+        link61 = self._matmul(link5, self._translation(0.044, -0.0092, 0.0))
+        link61 = self._matmul(link61, self._rotation((0.0, 0.0, -1.0), q6))
+        link62 = self._matmul(link5, self._translation(0.044, 0.0091, 0.0))
+        link62 = self._matmul(link62, self._rotation((0.0, 0.0, -1.0), -q6))
+        return {
+            "link5": link5,
+            "link61": link61,
+            "link62": link62,
+            "ee_link": self._matmul(link5, self._translation(0.091838, 0.0, 0.0)),
+            "arm_camera_link": self._matmul(link5, self._translation(0.03378, 0.0, 0.05052)),
+        }
+
+    def _box_min_z(self, transform: list[list[float]], center: tuple[float, float, float], size: tuple[float, float, float]) -> float:
+        min_z = float("inf")
+        for dx in (-size[0] / 2.0, size[0] / 2.0):
+            for dy in (-size[1] / 2.0, size[1] / 2.0):
+                for dz in (-size[2] / 2.0, size[2] / 2.0):
+                    point = (center[0] + dx, center[1] + dy, center[2] + dz)
+                    min_z = min(min_z, self._transform_point(transform, point)[2])
+        return min_z
+
+    def _format_heights(self, heights: dict[str, float]) -> dict[str, float]:
+        return {name: round(height, 3) for name, height in heights.items()}
+
+    def _identity_matrix(self) -> list[list[float]]:
+        return [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+
+    def _translation(self, x: float, y: float, z: float) -> list[list[float]]:
+        matrix = self._identity_matrix()
+        matrix[0][3] = x
+        matrix[1][3] = y
+        matrix[2][3] = z
+        return matrix
+
+    def _rotation(self, axis: tuple[float, float, float], angle: float) -> list[list[float]]:
+        x, y, z = axis
+        cos_a = math.cos(angle)
+        sin_a = math.sin(angle)
+        one_minus_cos = 1.0 - cos_a
+        return [
+            [
+                cos_a + x * x * one_minus_cos,
+                x * y * one_minus_cos - z * sin_a,
+                x * z * one_minus_cos + y * sin_a,
+                0.0,
+            ],
+            [
+                y * x * one_minus_cos + z * sin_a,
+                cos_a + y * y * one_minus_cos,
+                y * z * one_minus_cos - x * sin_a,
+                0.0,
+            ],
+            [
+                z * x * one_minus_cos - y * sin_a,
+                z * y * one_minus_cos + x * sin_a,
+                cos_a + z * z * one_minus_cos,
+                0.0,
+            ],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+
+    def _matmul(self, left: list[list[float]], right: list[list[float]]) -> list[list[float]]:
+        result = [[0.0 for _ in range(4)] for _ in range(4)]
+        for row in range(4):
+            for col in range(4):
+                result[row][col] = sum(left[row][idx] * right[idx][col] for idx in range(4))
+        return result
+
+    def _transform_point(self, transform: list[list[float]], point: tuple[float, float, float]) -> tuple[float, float, float]:
+        x, y, z = point
+        return (
+            transform[0][0] * x + transform[0][1] * y + transform[0][2] * z + transform[0][3],
+            transform[1][0] * x + transform[1][1] * y + transform[1][2] * z + transform[1][3],
+            transform[2][0] * x + transform[2][1] * y + transform[2][2] * z + transform[2][3],
+        )
 
     def _drive_forward(self, duration: float, speed: float):
         self.mobility.send_cmd_vel(linear_x=speed, angular_z=0.0)
