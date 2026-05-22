@@ -16,7 +16,7 @@ from pathlib import Path
 
 from brain_client.skill_types import Interface, InterfaceType, RobotState, RobotStateType, Skill, SkillResult
 from skills import _cube_vision
-from skills._cube_vision import VisionDetection, annotate_detection, detect_cube, detect_cubes
+from skills._cube_vision import VisionDetection, annotate_detection, detect_cube, detect_cubes, detect_wooden_basket
 
 
 class PickUpCube(Skill):
@@ -836,7 +836,10 @@ class PickUpCube(Skill):
         image_b64: str | None,
     ) -> list[tuple[float, VisionDetection]]:
         pickable: list[tuple[float, VisionDetection]] = []
+        basket = detect_wooden_basket(image_b64)
         for candidate in candidates:
+            if self._candidate_inside_visible_basket(candidate, basket):
+                continue
             support = self._candidate_white_support(candidate, image_b64)
             if not self._candidate_is_pickable_on_white(candidate, support):
                 continue
@@ -873,6 +876,37 @@ class PickUpCube(Skill):
         if best is not None and best[0] <= 0.30 and best[1] >= top_score - 0.04:
             return best[2]
         return top_candidate
+
+    def _candidate_inside_visible_basket(
+        self,
+        candidate: VisionDetection,
+        basket: VisionDetection | None,
+    ) -> bool:
+        if basket is None or basket.source != "opencv:wood" or basket.confidence < 0.38:
+            return False
+
+        basket_left = basket.x_center - basket.width / 2.0 - 0.015
+        basket_right = basket.x_center + basket.width / 2.0 + 0.015
+        basket_top = basket.y_center - basket.height / 2.0 - 0.015
+        basket_bottom = basket.y_center + basket.height / 2.0 + 0.010
+
+        cand_left = candidate.x_center - candidate.width / 2.0
+        cand_right = candidate.x_center + candidate.width / 2.0
+        cand_top = candidate.y_center - candidate.height / 2.0
+        cand_bottom = candidate.y_center + candidate.height / 2.0
+
+        center_inside = (
+            basket_left <= candidate.x_center <= basket_right
+            and basket_top <= candidate.y_center <= basket_bottom
+        )
+        if not center_inside and candidate.y_center > basket_bottom:
+            return False
+
+        overlap_x = max(0.0, min(cand_right, basket_right) - max(cand_left, basket_left))
+        overlap_y = max(0.0, min(cand_bottom, basket_bottom) - max(cand_top, basket_top))
+        overlap_ratio = (overlap_x * overlap_y) / max(0.0001, candidate.area)
+        center_in_basket_body = center_inside and candidate.y_center >= basket.y_center - basket.height * 0.38
+        return (center_in_basket_body and overlap_ratio >= 0.18) or overlap_ratio >= 0.55
 
     def _candidate_is_pickable_on_white(
         self,

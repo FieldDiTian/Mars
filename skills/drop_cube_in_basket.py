@@ -13,6 +13,17 @@ import base64
 import json
 from pathlib import Path
 
+try:
+    import rclpy
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import Image
+except Exception:
+    rclpy = None
+    HistoryPolicy = None
+    QoSProfile = None
+    ReliabilityPolicy = None
+    Image = None
+
 from brain_client.skill_types import Interface, InterfaceType, RobotState, RobotStateType, Skill, SkillResult
 from skills import _cube_vision
 
@@ -21,6 +32,7 @@ VisionDetection = _cube_vision.VisionDetection
 annotate_detection = _cube_vision.annotate_detection
 detect_basket = _cube_vision.detect_wooden_basket
 detect_cube = _cube_vision.detect_cube
+detect_cubes = _cube_vision.detect_cubes
 
 
 class DropCubeInBasket(Skill):
@@ -34,7 +46,7 @@ class DropCubeInBasket(Skill):
 
     HEAD_FLOOR_DEG = -22
     ROLL = 0.0
-    PITCH_DOWN = 1.45
+    PITCH_DOWN = 1.55
     YAW_CENTER = 0.0
 
     GRIPPER_OPEN_PERCENT = 100.0
@@ -43,14 +55,35 @@ class DropCubeInBasket(Skill):
     SEARCH_ROTATION_RAD = math.radians(30.0)
     ROTATE_GAIN_RAD = 0.90
     MAX_ROTATE_STEP_RAD = 0.32
-    CENTER_TOLERANCE = 0.10
-    ARM_LATERAL_ACCEPT_TOLERANCE = 0.36
-    NEAR_SIZE = 0.17
-    NEAR_Y = 0.60
+    CENTER_TOLERANCE = 0.08
+    ARM_LATERAL_ACCEPT_TOLERANCE = 0.10
+
+    RANGE_TOO_FAR = "TOO_FAR"
+    RANGE_GOOD_STANDOFF = "GOOD_STANDOFF"
+    RANGE_TOO_CLOSE = "TOO_CLOSE"
+    GOOD_STANDOFF_MIN_SIZE = 0.285
+    GOOD_STANDOFF_MIN_Y = 0.565
+    TOO_CLOSE_SIZE = 0.445
+    TOO_CLOSE_Y = 0.720
+    GOOD_DEPTH_MIN_M = 0.295
+    GOOD_DEPTH_MAX_M = 0.345
+    TOO_CLOSE_DEPTH_M = 0.285
+    TOO_CLOSE_P20_DEPTH_M = 0.265
+    DROP_X_NEUTRAL = 0.325
+    DROP_X_MIN = 0.300
+    DROP_X_MAX = 0.345
+    DEFAULT_BASKET_HEIGHT_M = 0.08
+    WRIST_BASKET_TARGET_X = 0.52
+    WRIST_BASKET_TARGET_Y = 0.52
+    WRIST_REFINE_X_GAIN_M = 0.15
+    WRIST_REFINE_Y_GAIN_M = 0.18
+    WRIST_REFINE_MAX_X_M = 0.022
+    WRIST_REFINE_MAX_Y_M = 0.060
+    GRASP_EFFORT_HELD_THRESHOLD = 35.0
 
     SAFE_Z = 0.22
-    MIN_RELEASE_Z = 0.105
-    MAX_RELEASE_Z = 0.18
+    MIN_RELEASE_Z = 0.130
+    MAX_RELEASE_Z = 0.170
     CARRY_CLEARANCE_Z = 0.25
     SURFACE_STRIP_Z = 0.045
     RELEASE_WIGGLE_STEPS = (
@@ -78,6 +111,11 @@ class DropCubeInBasket(Skill):
     DEBUG_ROOT = Path("/tmp/drop_cube_in_basket_debug")
     DEBUG_KEEP_RUNS = 6
     BASE_CMD_INTERVAL_S = 0.08
+    DEPTH_TOPIC_CANDIDATES = (
+        "/mars/main_camera/depth/image_rect_raw",
+        "/mars/main_camera/depth",
+        "/camera/depth/image_raw",
+    )
     SAFE_CARRY_ARM_JOINTS = [
         1.445009902188274,
         -1.3882526130365052,
@@ -91,6 +129,11 @@ class DropCubeInBasket(Skill):
         self._cancelled = False
         self._debug_run_dir: Path | None = None
         self._debug_snapshot_index = 0
+        self._depth_node = None
+        self._depth_sub = None
+        self._depth_topic: str | None = None
+        self._latest_depth_msg = None
+        self._last_basket_range: dict[str, object] | None = None
 
     @property
     def name(self):
@@ -137,6 +180,7 @@ class DropCubeInBasket(Skill):
         """
         self._cancelled = False
         self._post_release_pose: dict[str, float] | None = None
+        self._last_basket_range = None
         self._start_debug_run()
         if not self._interfaces_ready():
             return "Required robot interfaces are not available", SkillResult.FAILURE
@@ -176,15 +220,27 @@ class DropCubeInBasket(Skill):
         self._feedback(f"Basket detected: {detection.as_dict()}", annotated)
         self._save_debug_snapshot("basket_detected", basket_detection=detection)
 
+        final_depth_sample = self._basket_depth_sample(detection, timeout_s=0.35)
+        final_band, final_range_detail = self._basket_range_band(detection, final_depth_sample)
         x, y, release_z = self._estimate_drop_pose(
             detection=detection,
             basket_height_m=basket_height_m,
             forward_offset_m=forward_offset_m,
             lateral_offset_m=lateral_offset_m,
+            depth_sample=final_depth_sample,
         )
         above_z = max(self.SAFE_Z, release_z + 0.075)
         self.logger.info(f"[DropCubeInBasket] estimated pose x={x:.3f}, y={y:.3f}, release_z={release_z:.3f}")
-        target_pose = {"x": x, "y": y, "release_z": release_z, "above_z": above_z}
+        target_pose = {
+            "x": x,
+            "y": y,
+            "release_z": release_z,
+            "above_z": above_z,
+            "wrist_pitch": self.PITCH_DOWN,
+            "range_band": final_band,
+            "range_detail": final_range_detail,
+            "depth_sample": final_depth_sample,
+        }
         self._save_debug_snapshot("estimated_drop_pose", basket_detection=detection, target_pose=target_pose)
 
         if not self._pose_is_reachable(x, y, above_z) or not self._pose_is_reachable(x, y, release_z):
@@ -205,6 +261,31 @@ class DropCubeInBasket(Skill):
             self._save_debug_snapshot("move_above_basket_failed", basket_detection=detection, target_pose=target_pose)
             return "MOVE_FAILED: Could not move above basket", SkillResult.FAILURE
         self._save_debug_snapshot("above_basket", basket_detection=detection, target_pose=target_pose)
+
+        refined_x, refined_y, refined_target_pose = self._refine_drop_pose_from_wrist(
+            x=x,
+            y=y,
+            release_z=release_z,
+            above_z=above_z,
+            target_pose=target_pose,
+            basket_detection=detection,
+        )
+        if (refined_x, refined_y) != (x, y):
+            x, y, target_pose = refined_x, refined_y, refined_target_pose
+            self._feedback("Refine drop pose from wrist basket view")
+            if not self.manipulation.move_to_cartesian_pose(
+                x=x,
+                y=y,
+                z=above_z,
+                roll=self.ROLL,
+                pitch=self.PITCH_DOWN,
+                yaw=self.YAW_CENTER,
+                duration=1.0,
+                blocking=True,
+            ):
+                self._save_debug_snapshot("wrist_refine_move_failed", basket_detection=detection, target_pose=target_pose)
+                return "MOVE_FAILED: Could not move to wrist-refined basket pose", SkillResult.FAILURE
+            self._save_debug_snapshot("above_basket_wrist_refined", basket_detection=detection, target_pose=target_pose)
 
         self._feedback("Lower slightly")
         if not self.manipulation.move_to_cartesian_pose(
@@ -404,6 +485,7 @@ class DropCubeInBasket(Skill):
             prefix = f"{self._debug_snapshot_index:02d}_{safe_stage[:48]}"
             current_basket = detect_basket(self.main_image)
             current_wrist_cube = detect_cube(self.wrist_image)
+            current_wrist_basket = self._detect_wrist_basket()
             images = {
                 "main": self._write_b64_image(f"{prefix}_main.jpg", self.main_image),
                 "wrist": self._write_b64_image(f"{prefix}_wrist.jpg", self.wrist_image),
@@ -415,6 +497,10 @@ class DropCubeInBasket(Skill):
                     f"{prefix}_wrist_cube_detected.jpg",
                     annotate_detection(self.wrist_image, current_wrist_cube),
                 ),
+                "wrist_basket_detected": self._write_b64_image(
+                    f"{prefix}_wrist_basket_detected.jpg",
+                    annotate_detection(self.wrist_image, current_wrist_basket),
+                ),
             }
             metadata = {
                 "stage": stage,
@@ -422,7 +508,9 @@ class DropCubeInBasket(Skill):
                 "target_basket_detection": basket_detection.as_dict() if basket_detection else None,
                 "current_basket_detection": current_basket.as_dict() if current_basket else None,
                 "current_wrist_cube_detection": current_wrist_cube.as_dict() if current_wrist_cube else None,
+                "current_wrist_basket_detection": current_wrist_basket.as_dict() if current_wrist_basket else None,
                 "target_pose": target_pose,
+                "last_basket_range": self._last_basket_range,
                 "images": {name: str(path) for name, path in images.items() if path is not None},
                 "arm_state": self._arm_state_snapshot(),
             }
@@ -464,12 +552,28 @@ class DropCubeInBasket(Skill):
         detection = None
         scans = 0
         align_steps = 0
+        max_align_steps = max(max_scan_steps + 6, max_scan_steps * 2)
 
         while scans < max_scan_steps and not self._cancelled:
             previous_main = self.main_image
             self._wait_for_fresh_image("main_image", previous_main, timeout_s=0.45)
             detection = detect_basket(self.main_image)
             if detection is None or detection.confidence < 0.34:
+                front_depth = self._front_depth_sample(timeout_s=0.20)
+                if self._front_depth_is_too_close(front_depth):
+                    self._last_basket_range = {
+                        "band": self.RANGE_TOO_CLOSE,
+                        "detail": "basket not visible; front depth is inside close limit",
+                        "front_depth": front_depth,
+                    }
+                    self._feedback(f"Basket too close for vision; backing up with depth sample {front_depth}")
+                    self._save_debug_snapshot(f"scan_{scans + 1}_depth_too_close_back_up")
+                    self._drive_backward(duration=0.45, speed=0.055)
+                    time.sleep(0.30)
+                    align_steps += 1
+                    if align_steps >= max_align_steps:
+                        break
+                    continue
                 self._feedback(f"Find basket: scan direction {scans + 1}/{max_scan_steps}")
                 self._save_debug_snapshot(f"scan_{scans + 1}_basket_not_visible")
                 self._turn_base(angular_z=0.35, duration=0.75)
@@ -481,29 +585,51 @@ class DropCubeInBasket(Skill):
             self._feedback(f"Fresh basket candidate: {detection.as_dict()}", annotated)
             self._save_debug_snapshot(f"scan_{scans + 1}_basket_candidate", basket_detection=detection)
             centered = abs(detection.x_error) <= self.CENTER_TOLERANCE
-            close_enough = max(detection.width, detection.height) >= self.NEAR_SIZE or detection.y_center >= self.NEAR_Y
+            depth_sample = self._basket_depth_sample(detection, timeout_s=0.22)
+            range_band, range_detail = self._basket_range_band(detection, depth_sample)
+            self._last_basket_range = {
+                "band": range_band,
+                "detail": range_detail,
+                "depth_sample": depth_sample,
+                "detection": detection.as_dict(),
+            }
             within_arm_lateral_reach = (
                 detection.source == "opencv:wood"
-                and close_enough
+                and range_band == self.RANGE_GOOD_STANDOFF
                 and abs(detection.x_error) <= self.ARM_LATERAL_ACCEPT_TOLERANCE
+                and not self._basket_detection_clipped(detection)
             )
-            if close_enough and (centered or within_arm_lateral_reach):
+            if range_band == self.RANGE_GOOD_STANDOFF and centered:
+                self._feedback(f"Basket range {range_band}: {range_detail}")
                 return detection
 
-            if not centered:
+            if range_band == self.RANGE_TOO_CLOSE:
+                self._feedback(f"Basket range {range_band}: {range_detail}; backing up")
+                self._save_debug_snapshot(f"scan_{scans + 1}_back_up_from_basket", basket_detection=detection)
+                self._drive_backward(duration=0.30, speed=0.045)
+                time.sleep(0.30)
+            elif not centered:
                 angle = -max(-self.MAX_ROTATE_STEP_RAD, min(self.MAX_ROTATE_STEP_RAD, detection.x_error * self.ROTATE_GAIN_RAD))
                 self._feedback(f"Align base to basket: x_error={detection.x_error:.2f}, rotate={angle:.2f}rad")
                 self._save_debug_snapshot(f"scan_{scans + 1}_align_base_to_basket", basket_detection=detection)
                 self._turn_base(angular_z=0.35 if angle > 0 else -0.35, duration=min(0.8, abs(angle) / 0.35 + 0.15))
                 time.sleep(0.35)
-            elif not close_enough:
-                self._feedback("Move closer to basket")
+            elif range_band == self.RANGE_TOO_FAR:
+                self._feedback(f"Basket range {range_band}: {range_detail}; moving forward slowly")
                 self._save_debug_snapshot(f"scan_{scans + 1}_approach_basket", basket_detection=detection)
-                self._drive_forward(duration=0.55, speed=0.08)
-                time.sleep(0.35)
+                self._drive_forward(duration=0.35, speed=0.040)
+                time.sleep(0.30)
+            elif within_arm_lateral_reach:
+                self._feedback(
+                    f"Basket is in range but not centered enough: x_error={detection.x_error:.2f}; realigning"
+                )
+                self._save_debug_snapshot(f"scan_{scans + 1}_realign_basket", basket_detection=detection)
+                angle = -max(-self.MAX_ROTATE_STEP_RAD, min(self.MAX_ROTATE_STEP_RAD, detection.x_error * self.ROTATE_GAIN_RAD))
+                self._turn_base(angular_z=0.30 if angle > 0 else -0.30, duration=min(0.6, abs(angle) / 0.30 + 0.12))
+                time.sleep(0.30)
 
             align_steps += 1
-            if align_steps >= max_scan_steps:
+            if align_steps >= max_align_steps:
                 break
 
         return None
@@ -514,12 +640,18 @@ class DropCubeInBasket(Skill):
         basket_height_m: float,
         forward_offset_m: float,
         lateral_offset_m: float,
+        depth_sample: dict[str, float | str] | None = None,
     ) -> tuple[float, float, float]:
         apparent_size = max(detection.width, detection.height)
-        x_from_size = 0.34 - max(0.0, apparent_size - 0.10) * 0.55
-        x_from_y = 0.34 - max(0.0, detection.y_center - 0.42) * 0.28
-        x = 0.50 * x_from_size + 0.50 * x_from_y + forward_offset_m
-        x = max(0.18, min(0.36, x))
+        x = self.DROP_X_NEUTRAL
+        if depth_sample is not None and depth_sample.get("median_m") is not None:
+            depth_m = float(depth_sample["median_m"])
+            target_depth = (self.GOOD_DEPTH_MIN_M + self.GOOD_DEPTH_MAX_M) * 0.5
+            x += max(-0.015, min(0.015, (depth_m - target_depth) * 0.16))
+        else:
+            x += max(-0.014, min(0.014, (0.360 - apparent_size) * 0.07))
+        x += forward_offset_m
+        x = max(self.DROP_X_MIN, min(self.DROP_X_MAX, x))
 
         effective_x_center = detection.x_center
         if detection.source == "opencv:wood":
@@ -531,12 +663,373 @@ class DropCubeInBasket(Skill):
                 effective_x_center -= detection.width * 0.08
 
         y = (0.5 - effective_x_center) * 0.36 + lateral_offset_m
-        y = max(-0.17, min(0.17, y))
+        y = max(-0.160, min(0.160, y))
 
-        basket_height_m = max(0.02, min(0.16, basket_height_m))
-        release_z = basket_height_m + 0.045
+        if basket_height_m <= 0.03:
+            basket_height_m = self.DEFAULT_BASKET_HEIGHT_M
+        basket_height_m = max(0.04, min(0.16, basket_height_m))
+        release_z = basket_height_m + 0.065
         release_z = max(self.MIN_RELEASE_Z, min(self.MAX_RELEASE_Z, release_z))
         return x, y, release_z
+
+    def _refine_drop_pose_from_wrist(
+        self,
+        x: float,
+        y: float,
+        release_z: float,
+        above_z: float,
+        target_pose: dict[str, object],
+        basket_detection: VisionDetection | None = None,
+    ) -> tuple[float, float, dict[str, object]]:
+        wrist_basket = self._detect_wrist_basket()
+        if wrist_basket is None or wrist_basket.confidence < 0.30:
+            return x, y, target_pose
+
+        dx = (self.WRIST_BASKET_TARGET_Y - wrist_basket.y_center) * self.WRIST_REFINE_X_GAIN_M
+        dy = (self.WRIST_BASKET_TARGET_X - wrist_basket.x_center) * self.WRIST_REFINE_Y_GAIN_M
+        dx = max(-self.WRIST_REFINE_MAX_X_M, min(self.WRIST_REFINE_MAX_X_M, dx))
+        dy = max(-self.WRIST_REFINE_MAX_Y_M, min(self.WRIST_REFINE_MAX_Y_M, dy))
+        refined_x = max(self.DROP_X_MIN, min(self.DROP_X_MAX, x + dx))
+        refined_y = max(-0.160, min(0.160, y + dy))
+        if abs(refined_x - x) < 0.006 and abs(refined_y - y) < 0.006:
+            return x, y, target_pose
+        if not self._pose_is_reachable(refined_x, refined_y, above_z) or not self._pose_is_reachable(refined_x, refined_y, release_z):
+            self.logger.warning(
+                "[DropCubeInBasket] wrist-refined pose unreachable "
+                f"x={refined_x:.3f}, y={refined_y:.3f}, z={release_z:.3f}"
+            )
+            return x, y, target_pose
+
+        refined_target_pose = dict(target_pose)
+        refined_target_pose["x"] = refined_x
+        refined_target_pose["y"] = refined_y
+        refined_target_pose["wrist_refinement"] = {
+            "basket": wrist_basket.as_dict(),
+            "dx": round(refined_x - x, 3),
+            "dy": round(refined_y - y, 3),
+            "target_x": self.WRIST_BASKET_TARGET_X,
+            "target_y": self.WRIST_BASKET_TARGET_Y,
+        }
+        self.logger.info(
+            "[DropCubeInBasket] wrist refinement "
+            f"basket={wrist_basket.as_dict()} dx={refined_x - x:.3f} dy={refined_y - y:.3f}"
+        )
+        self._save_debug_snapshot("wrist_refine_estimate", basket_detection=basket_detection, target_pose=refined_target_pose)
+        return refined_x, refined_y, refined_target_pose
+
+    def _detect_wrist_basket(self) -> VisionDetection | None:
+        cv2 = getattr(_cube_vision, "cv2", None)
+        np = getattr(_cube_vision, "np", None)
+        if cv2 is None or np is None:
+            return None
+        image = _cube_vision.decode_b64_image(self.wrist_image)
+        if image is None:
+            return None
+        h, w = image.shape[:2]
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([5, 45, 80]), np.array([42, 230, 255]))
+        # Ignore the gripper body and close small colored cubes into much
+        # smaller blobs than the basket's connected wood frame.
+        mask[int(h * 0.68) :, :] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8), iterations=2)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8), iterations=1)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: tuple[float, VisionDetection] | None = None
+        for contour in contours:
+            area_px = cv2.contourArea(contour)
+            if area_px < w * h * 0.006:
+                continue
+            x0, y0, bw, bh = cv2.boundingRect(contour)
+            if bw <= 0 or bh <= 0:
+                continue
+            width = bw / float(w)
+            height = bh / float(h)
+            if width < 0.12 or height < 0.08 or width > 0.70 or height > 0.65:
+                continue
+            x_center = (x0 + bw / 2.0) / float(w)
+            y_center = (y0 + bh / 2.0) / float(h)
+            if y_center > 0.66:
+                continue
+            aspect = bw / float(bh)
+            if aspect < 0.35 or aspect > 4.2:
+                continue
+            hull_area = cv2.contourArea(cv2.convexHull(contour))
+            if hull_area <= 0:
+                continue
+            solidity = min(1.0, area_px / hull_area)
+            hsv_patch = hsv[y0 : y0 + bh, x0 : x0 + bw]
+            raw_wood = (
+                (hsv_patch[:, :, 0] >= 5)
+                & (hsv_patch[:, :, 0] <= 42)
+                & (hsv_patch[:, :, 1] >= 45)
+                & (hsv_patch[:, :, 1] <= 230)
+                & (hsv_patch[:, :, 2] >= 80)
+            )
+            raw_wood_ratio = float(np.count_nonzero(raw_wood)) / max(1, bw * bh)
+            if raw_wood_ratio < 0.12:
+                continue
+            size_score = min(1.0, area_px / float(w * h * 0.10))
+            center_score = 1.0 - min(1.0, abs(x_center - 0.5) * 1.3)
+            top_score = 1.0 - min(1.0, max(0.0, y_center - 0.50) / 0.18)
+            score = 0.34 * size_score + 0.28 * solidity + 0.20 * raw_wood_ratio + 0.10 * center_score + 0.08 * top_score
+            detection = VisionDetection(
+                label="basket",
+                confidence=float(max(0.0, min(0.90, score))),
+                x_center=float(x_center),
+                y_center=float(y_center),
+                width=float(width),
+                height=float(height),
+                source="opencv:wrist_wood",
+            )
+            if best is None or score > best[0]:
+                best = (score, detection)
+        return best[1] if best else None
+
+    def _basket_range_band(
+        self,
+        detection: VisionDetection,
+        depth_sample: dict[str, float | str] | None,
+    ) -> tuple[str, str]:
+        apparent_size = max(detection.width, detection.height)
+        median_depth = self._depth_value(depth_sample, "median_m")
+        p20_depth = self._depth_value(depth_sample, "p20_m")
+        clipped = self._basket_detection_clipped(detection)
+        image_good = (
+            not clipped
+            and apparent_size >= self.GOOD_STANDOFF_MIN_SIZE
+            and detection.y_center >= self.GOOD_STANDOFF_MIN_Y
+        )
+
+        if median_depth is not None:
+            if median_depth <= self.TOO_CLOSE_DEPTH_M or (
+                p20_depth is not None
+                and p20_depth <= self.TOO_CLOSE_P20_DEPTH_M
+                and apparent_size >= self.GOOD_STANDOFF_MIN_SIZE
+                and detection.y_center >= self.GOOD_STANDOFF_MIN_Y
+            ):
+                return (
+                    self.RANGE_TOO_CLOSE,
+                    f"depth median={median_depth:.3f}m p20={p20_depth}",
+                )
+            if image_good:
+                return (
+                    self.RANGE_GOOD_STANDOFF,
+                    f"image/depth good: depth median={median_depth:.3f}m, size={apparent_size:.3f}, y={detection.y_center:.3f}",
+                )
+            if (
+                self.GOOD_DEPTH_MIN_M <= median_depth <= self.GOOD_DEPTH_MAX_M
+                and not clipped
+                and apparent_size >= self.GOOD_STANDOFF_MIN_SIZE - 0.010
+                and detection.y_center >= self.GOOD_STANDOFF_MIN_Y - 0.015
+            ):
+                return (
+                    self.RANGE_GOOD_STANDOFF,
+                    f"depth median={median_depth:.3f}m, size={apparent_size:.3f}, y={detection.y_center:.3f}",
+                )
+            if median_depth > self.GOOD_DEPTH_MAX_M:
+                return (
+                    self.RANGE_TOO_FAR,
+                    f"depth median={median_depth:.3f}m > {self.GOOD_DEPTH_MAX_M:.2f}m",
+                )
+
+        image_too_close = apparent_size >= self.TOO_CLOSE_SIZE or (
+            not clipped
+            and apparent_size >= self.GOOD_STANDOFF_MIN_SIZE + 0.055
+            and detection.y_center >= self.TOO_CLOSE_Y
+        )
+        if image_too_close:
+            return (
+                self.RANGE_TOO_CLOSE,
+                f"image size={apparent_size:.3f}, y={detection.y_center:.3f}",
+            )
+        if image_good:
+            return (
+                self.RANGE_GOOD_STANDOFF,
+                f"image size={apparent_size:.3f}, y={detection.y_center:.3f}",
+            )
+        return (
+            self.RANGE_TOO_FAR,
+            f"image size={apparent_size:.3f}, y={detection.y_center:.3f}",
+        )
+
+    def _depth_value(self, sample: dict[str, float | str] | None, key: str) -> float | None:
+        if sample is None:
+            return None
+        value = sample.get(key)
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return float(value)
+        return None
+
+    def _basket_detection_clipped(self, detection: VisionDetection) -> bool:
+        left = detection.x_center - detection.width / 2.0
+        right = detection.x_center + detection.width / 2.0
+        return left <= 0.025 or right >= 0.975
+
+    def _front_depth_is_too_close(self, sample: dict[str, float | str] | None) -> bool:
+        median_depth = self._depth_value(sample, "median_m")
+        p20_depth = self._depth_value(sample, "p20_m")
+        valid_ratio = self._depth_value(sample, "valid_ratio")
+        if median_depth is None or valid_ratio is None or valid_ratio < 0.06:
+            return False
+        return median_depth <= self.TOO_CLOSE_DEPTH_M or (
+            p20_depth is not None and p20_depth <= self.TOO_CLOSE_P20_DEPTH_M
+        )
+
+    def _basket_depth_sample(
+        self,
+        detection: VisionDetection,
+        timeout_s: float = 0.25,
+    ) -> dict[str, float | str] | None:
+        left = detection.x_center - detection.width * 0.38
+        right = detection.x_center + detection.width * 0.38
+        top = detection.y_center - detection.height * 0.10
+        bottom = detection.y_center + detection.height * 0.45
+        return self._depth_sample_roi(left, top, right, bottom, timeout_s=timeout_s)
+
+    def _front_depth_sample(self, timeout_s: float = 0.20) -> dict[str, float | str] | None:
+        return self._depth_sample_roi(0.36, 0.55, 0.64, 0.84, timeout_s=timeout_s)
+
+    def _depth_sample_roi(
+        self,
+        left: float,
+        top: float,
+        right: float,
+        bottom: float,
+        timeout_s: float,
+    ) -> dict[str, float | str] | None:
+        depth = self._latest_depth_array_m(timeout_s=timeout_s)
+        np = getattr(_cube_vision, "np", None)
+        if depth is None or np is None:
+            return None
+        h, w = depth.shape[:2]
+        x1 = max(0, min(w - 1, int(left * w)))
+        x2 = max(x1 + 1, min(w, int(right * w)))
+        y1 = max(0, min(h - 1, int(top * h)))
+        y2 = max(y1 + 1, min(h, int(bottom * h)))
+        roi = depth[y1:y2, x1:x2]
+        valid_mask = np.isfinite(roi) & (roi > 0.12) & (roi < 3.0)
+        valid = roi[valid_mask]
+        valid_ratio = float(valid.size) / float(max(1, roi.size))
+        if valid.size < 12 or valid_ratio < 0.025:
+            return {
+                "topic": self._depth_topic or "",
+                "valid_ratio": round(valid_ratio, 3),
+                "median_m": None,
+                "p20_m": None,
+            }
+        return {
+            "topic": self._depth_topic or "",
+            "valid_ratio": round(valid_ratio, 3),
+            "median_m": round(float(np.median(valid)), 3),
+            "p20_m": round(float(np.percentile(valid, 20)), 3),
+        }
+
+    def _latest_depth_array_m(self, timeout_s: float) -> object | None:
+        if not self._ensure_depth_subscription():
+            return None
+        msg = self._wait_for_depth_msg(timeout_s=timeout_s)
+        if msg is None:
+            return None
+        return self._depth_msg_to_array_m(msg)
+
+    def _ensure_depth_subscription(self) -> bool:
+        if self._depth_sub is not None:
+            return True
+        if rclpy is None or Image is None or QoSProfile is None or ReliabilityPolicy is None or HistoryPolicy is None:
+            return False
+        if not rclpy.ok():
+            return False
+        try:
+            self._depth_node = rclpy.create_node(f"drop_cube_depth_sampler_{id(self):x}")
+            self._depth_topic = self._select_depth_topic()
+            qos = QoSProfile(
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            )
+            self._depth_sub = self._depth_node.create_subscription(
+                Image,
+                self._depth_topic,
+                self._on_depth_image,
+                qos,
+            )
+            self.logger.info(f"[DropCubeInBasket] using depth topic {self._depth_topic}")
+            return True
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] depth subscription unavailable: {exc}")
+            self._depth_node = None
+            self._depth_sub = None
+            self._depth_topic = None
+            return False
+
+    def _select_depth_topic(self) -> str:
+        if self._depth_node is None:
+            return self.DEPTH_TOPIC_CANDIDATES[0]
+        try:
+            topics = {name: types for name, types in self._depth_node.get_topic_names_and_types()}
+            for candidate in self.DEPTH_TOPIC_CANDIDATES:
+                if "sensor_msgs/msg/Image" in topics.get(candidate, []):
+                    return candidate
+        except Exception:
+            pass
+        return self.DEPTH_TOPIC_CANDIDATES[0]
+
+    def _on_depth_image(self, msg):
+        self._latest_depth_msg = msg
+
+    def _wait_for_depth_msg(self, timeout_s: float):
+        if self._depth_node is None or rclpy is None:
+            return self._latest_depth_msg
+        previous = self._latest_depth_msg
+        deadline = time.time() + max(0.0, timeout_s)
+        while time.time() < deadline and not self._cancelled:
+            try:
+                rclpy.spin_once(self._depth_node, timeout_sec=0.03)
+            except Exception as exc:
+                self.logger.warning(f"[DropCubeInBasket] depth spin failed: {exc}")
+                break
+            if self._latest_depth_msg is not None and self._latest_depth_msg is not previous:
+                return self._latest_depth_msg
+        return self._latest_depth_msg
+
+    def _depth_msg_to_array_m(self, msg):
+        np = getattr(_cube_vision, "np", None)
+        if np is None or msg is None:
+            return None
+        encoding = str(getattr(msg, "encoding", "")).lower()
+        if encoding in ("16uc1", "mono16"):
+            dtype = np.uint16
+            scale = 0.001
+        elif encoding == "16sc1":
+            dtype = np.int16
+            scale = 0.001
+        elif encoding in ("32fc1", "mono32"):
+            dtype = np.float32
+            scale = 1.0
+        elif encoding == "32sc1":
+            dtype = np.int32
+            scale = 0.001
+        else:
+            self.logger.warning(f"[DropCubeInBasket] unsupported depth encoding {encoding}")
+            return None
+
+        try:
+            itemsize = np.dtype(dtype).itemsize
+            row_elems = max(int(msg.width), int(msg.step) // itemsize)
+            raw = np.frombuffer(msg.data, dtype=dtype)
+            needed = int(msg.height) * row_elems
+            if raw.size < needed:
+                return None
+            array = raw[:needed].reshape((int(msg.height), row_elems))[:, : int(msg.width)]
+            meters = array.astype(np.float32) * scale
+            if encoding in ("32fc1", "mono32") and float(np.nanmedian(meters)) > 20.0:
+                meters *= 0.001
+            meters[~np.isfinite(meters)] = 0.0
+            return meters
+        except Exception as exc:
+            self.logger.warning(f"[DropCubeInBasket] failed to decode depth image: {exc}")
+            return None
 
     def _pose_is_reachable(
         self,
@@ -739,6 +1232,7 @@ class DropCubeInBasket(Skill):
         self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=0.8)
         wrist_cube = detect_cube(self.wrist_image)
         basket = detect_basket(self.main_image)
+        cube_in_basket = self._main_cube_inside_basket(basket)
         held, clear_empty, gripper_detail = self._holding_state()
 
         basket_visible = basket is not None and basket.confidence >= 0.34
@@ -750,10 +1244,38 @@ class DropCubeInBasket(Skill):
         wrist_clear = wrist_cube is None or wrist_cube.confidence < 0.25 or not wrist_cube_in_gripper
         if held:
             return False, True, f"cube still appears held; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
-        if basket_visible and (wrist_clear or clear_empty):
+        if basket_visible and cube_in_basket is not None and (wrist_clear or clear_empty):
             basket_detail = basket.as_dict() if basket else None
-            return True, False, f"gripper_empty_or_clear=True; basket={basket_detail}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
-        return False, False, f"wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
+            return True, False, f"gripper_empty_or_clear=True; basket={basket_detail}; cube_in_basket={cube_in_basket.as_dict()}; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; {gripper_detail}"
+        return False, False, f"no cube verified inside basket opening; wrist_cube={wrist_cube.as_dict() if wrist_cube else None}; basket={basket.as_dict() if basket else None}; {gripper_detail}"
+
+    def _main_cube_inside_basket(self, basket: VisionDetection | None) -> VisionDetection | None:
+        if basket is None or basket.confidence < 0.34:
+            return None
+        candidates = detect_cubes(self.main_image, max_candidates=16)
+        if not candidates:
+            return None
+
+        basket_left = basket.x_center - basket.width / 2.0 - 0.020
+        basket_right = basket.x_center + basket.width / 2.0 + 0.020
+        basket_top = basket.y_center - basket.height / 2.0 - 0.020
+        opening_bottom = basket.y_center + basket.height * 0.08
+
+        best: VisionDetection | None = None
+        best_score = -1.0
+        for candidate in candidates:
+            if candidate.confidence < 0.30:
+                continue
+            if not (
+                basket_left <= candidate.x_center <= basket_right
+                and basket_top <= candidate.y_center <= opening_bottom
+            ):
+                continue
+            score = candidate.confidence + candidate.area * 10.0
+            if score > best_score:
+                best = candidate
+                best_score = score
+        return best
 
     def _wrist_cube_in_gripper(self, detection: VisionDetection) -> bool:
         left = detection.x_center - detection.width / 2.0
@@ -787,10 +1309,11 @@ class DropCubeInBasket(Skill):
             effort = abs(float(arm_state.effort[5]))
 
         open_like = position is not None and position > 0.35
-        held_by_position = position is not None and position < 0.08
-        clear_empty = bool(open_like)
-        held_by_effort = effort is not None and effort >= 8.0 and not open_like
+        closed_like = position is not None and position < 0.08
+        held_by_effort = effort is not None and effort >= self.GRASP_EFFORT_HELD_THRESHOLD and not open_like
         wrist_held, wrist_detail = self._wrist_holding_evidence()
+        held_by_position = bool(closed_like and (held_by_effort or wrist_held))
+        clear_empty = bool(open_like or (closed_like and not held_by_effort and not wrist_held))
         detail = f"gripper_position={position}, gripper_effort={effort}; {wrist_detail}"
         held = held_by_position or held_by_effort or wrist_held
         return held, clear_empty and not held_by_effort and not wrist_held, detail
@@ -828,9 +1351,11 @@ class DropCubeInBasket(Skill):
             # After release the wrist camera often sees floor cubes between the
             # open jaws. Treat only large, centered, lower-frame blobs as
             # plausible evidence that a cube is still trapped in the gripper.
-            if width < 0.16 or height < 0.18 or bottom < 0.78 or y_center < 0.58:
+            if width < 0.16 or height < 0.18 or bottom < 0.78 or y_center < 0.62:
                 continue
-            if x_center < 0.30 or x_center > 0.70:
+            if width > 0.56 or height > 0.58:
+                continue
+            if x_center < 0.38 or x_center > 0.66:
                 continue
             patch = mask[y : y + bh, x : x + bw]
             fill = float(cv2.countNonZero(patch)) / float(max(1, bw * bh))
@@ -915,6 +1440,9 @@ class DropCubeInBasket(Skill):
 
     def _drive_forward(self, duration: float, speed: float):
         self._drive_base(linear_x=abs(speed), angular_z=0.0, duration=duration)
+
+    def _drive_backward(self, duration: float, speed: float):
+        self._drive_base(linear_x=-abs(speed), angular_z=0.0, duration=duration)
 
     def _turn_base(self, angular_z: float, duration: float):
         self._drive_base(linear_x=0.0, angular_z=angular_z, duration=duration)

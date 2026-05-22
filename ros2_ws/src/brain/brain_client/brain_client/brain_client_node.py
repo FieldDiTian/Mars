@@ -478,6 +478,8 @@ class BrainClientNode(Node):
         # Flag to keep track of primitive registration status
         self.primitives_registered = False
         self._pending_next_task = None
+        self._pending_next_task_from_stop = False
+        self._suppress_passive_images_until_chat = False
 
         # Pose stamping for local navigation compensation
         # Stores (x, y, theta) when an image is sent to the agent
@@ -542,9 +544,14 @@ class BrainClientNode(Node):
                 "No primitives received from /brain/available_skills after 25s"
             )
 
+        self._directive_state_path = os.path.join(
+            os.path.expanduser("~"), ".ros", "brain_current_directive.json"
+        )
+
         self.directives, self.current_directive = initialize_agents(
             self.get_logger(), self.primitives_dict
         )
+        self._restore_persisted_directive()
 
         # Activate input devices required by the current directive
         if self.current_directive:
@@ -1043,6 +1050,11 @@ class BrainClientNode(Node):
                 "\033[93m[BrainClient] Brain is not active. Skipping chat_in message.\033[0m"
             )
             return
+
+        # After activation/reset, the first user instruction should be the
+        # thing that starts the agent. Passive image callbacks are held until
+        # this message arrives so stale server state cannot resume an old task.
+        self._suppress_passive_images_until_chat = False
 
         self.chat_history.append(data)
 
@@ -1631,6 +1643,7 @@ class BrainClientNode(Node):
                         f"Storing pending task: {payload.next_task.type}"
                     )
                     self._pending_next_task = payload.next_task
+                    self._pending_next_task_from_stop = True
                     execute_next_task_immediately = False  # Don't execute now
 
                 # Request cancellation
@@ -1666,6 +1679,7 @@ class BrainClientNode(Node):
         if execute_next_task_immediately and payload.next_task is not None:
             # Ensure any previously pending task is cleared if we are executing a new one directly
             self._pending_next_task = None
+            self._pending_next_task_from_stop = False
 
             self.get_logger().info(
                 f"\033[92m[BrainClient] Next task: {payload.next_task.type}\033[0m"
@@ -1743,6 +1757,7 @@ class BrainClientNode(Node):
         else:
             # Ensure pending task is cleared if no next task is given
             self._pending_next_task = None
+            self._pending_next_task_from_stop = False
             self.get_logger().info(
                 "\033[94m[BrainClient] No next task provided or task is pending.\033[0m"
             )
@@ -1763,6 +1778,13 @@ class BrainClientNode(Node):
             return
 
         if self.ready_for_image and self.last_image is not None:
+            if self._suppress_passive_images_until_chat:
+                self.get_logger().info(
+                    "\033[93m[BrainClient] Waiting for user chat before first passive image callback after activation.\033[0m"
+                )
+                self.ready_for_image = False
+                return
+
             self.get_logger().info(
                 "\033[93m[BrainClient] Sending image callback.\033[0m"
             )
@@ -2128,17 +2150,22 @@ class BrainClientNode(Node):
                 reason=local_reason,
             )
 
-        # --- THEN, check and execute pending task if previous was cancelled OR succeeded in the meantime ---
-        if (
-            result.success_type
-            in [SkillResult.CANCELLED.value, SkillResult.SUCCESS.value]
-            and self._pending_next_task is not None
-        ):
+        # --- THEN, execute a task queued by an interrupt once the old result arrives. ---
+        should_execute_pending = (
+            self._pending_next_task is not None
+            and (
+                result.success_type
+                in [SkillResult.CANCELLED.value, SkillResult.SUCCESS.value]
+                or self._pending_next_task_from_stop
+            )
+        )
+        if should_execute_pending:
             self.get_logger().info(
                 f"Executing pending task after internal cancellation: {self._pending_next_task.type}"
             )
             pending_task = self._pending_next_task
             self._pending_next_task = None  # Clear before sending new goal
+            self._pending_next_task_from_stop = False
 
             # Translate LLM name → skill ID
             if pending_task.type in self._name_to_id:
@@ -2177,6 +2204,7 @@ class BrainClientNode(Node):
                 f"Clearing pending task {self._pending_next_task.type} because previous task finished with type {result.success_type}"
             )
             self._pending_next_task = None
+            self._pending_next_task_from_stop = False
 
     def _handle_primitives_and_directive_registered(self, msg):
         """
@@ -2321,10 +2349,44 @@ class BrainClientNode(Node):
         )
         self.ws_bridge.send_message(reg_msg)
 
+    def _persist_current_directive(self):
+        if self.current_directive is None:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._directive_state_path), exist_ok=True)
+            with open(self._directive_state_path, "w", encoding="utf-8") as f:
+                json.dump({"current_directive": self.current_directive.id}, f)
+        except Exception as exc:
+            self.get_logger().warning(
+                f"Could not persist current directive: {exc}"
+            )
+
+    def _restore_persisted_directive(self):
+        try:
+            with open(self._directive_state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            self.get_logger().warning(
+                f"Could not read persisted directive: {exc}"
+            )
+            return
+
+        directive_name = data.get("current_directive")
+        if directive_name in self.directives:
+            self.current_directive = self.directives[directive_name]
+            self.get_logger().info(
+                f"Restored persisted directive: {directive_name}"
+            )
+        elif directive_name:
+            self.get_logger().warning(
+                f"Persisted directive '{directive_name}' is not available"
+            )
+
     def set_directive_callback(self, msg: String):
         """
         Callback for changing the AI's directive.
-        Note: This only changes the current directive, NOT the startup directive.
         """
         directive_name = msg.data.strip()
         self.get_logger().info(f"Received directive change request: {directive_name}")
@@ -2332,6 +2394,7 @@ class BrainClientNode(Node):
         if directive_name in self.directives:
             self.current_directive = self.directives[directive_name]
             self.get_logger().info(f"Activated directive: {directive_name}")
+            self._persist_current_directive()
 
             # Clear local chat history when changing agent
             self.chat_history = []
@@ -2423,6 +2486,7 @@ class BrainClientNode(Node):
             self.cmd_vel_pub.publish(stop_cmd)
 
         self._pending_next_task = None  # Clear any pending task
+        self._pending_next_task_from_stop = False
 
     def _perform_brain_reset(self, memory_state: str):
         # Clear local chat history
@@ -2712,9 +2776,16 @@ class BrainClientNode(Node):
                 )
 
             # Reload directives locally
+            previous_directive_id = (
+                self.current_directive.id if self.current_directive else None
+            )
             self.directives, self.current_directive = initialize_agents(
                 self.get_logger(), self.primitives_dict
             )
+            if previous_directive_id in self.directives:
+                self.current_directive = self.directives[previous_directive_id]
+            else:
+                self._restore_persisted_directive()
 
             # Re-register with server
             self.register_primitives_and_directive()
@@ -2778,6 +2849,8 @@ class BrainClientNode(Node):
 
         self.primitive_running = None
         self._pending_next_task = None  # Explicitly clear pending task on deactivation
+        self._pending_next_task_from_stop = False
+        self._suppress_passive_images_until_chat = False
 
         # Stop gaze tracker
         self._stop_gaze_tracker()
@@ -2813,6 +2886,8 @@ class BrainClientNode(Node):
         
         self.is_brain_active = True
         self._start_brain_subscriptions()
+        self.ready_for_image = False
+        self._suppress_passive_images_until_chat = True
 
         self.get_logger().info(
             f"\033[1;92m[BrainClient] Continuing with current directive: {self.current_directive.id}\033[0m"
@@ -2843,13 +2918,12 @@ class BrainClientNode(Node):
         # Wait 0.5 seconds to ensure the server has time to process the message
         time.sleep(0.5)
 
-        self._unregister_primitives()
-        self.register_primitives_and_directive()
+        self._perform_brain_reset("clear")
         self.activate_directive_inputs()
-        self.ready_for_image = True
+        self.ready_for_image = False
 
         self.get_logger().info(
-            "\033[1;92m[BrainClient] Brain reactivated and reset initiated.\033[0m"
+            "\033[1;92m[BrainClient] Brain reactivated, reset, and waiting for user instruction.\033[0m"
         )
 
     def handle_set_brain_active(self, request, response):
@@ -2863,7 +2937,7 @@ class BrainClientNode(Node):
             else:
                 self._reactivate_brain()
                 response.success = True
-                response.message = "Brain reactivated and reset initiated."
+                response.message = "Brain reactivated and reset. Waiting for user instruction."
         else:  # False means deactivate
             if not self.is_brain_active:
                 msg = "Brain is already inactive."

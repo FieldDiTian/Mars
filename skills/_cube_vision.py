@@ -388,31 +388,31 @@ def _cube_target_score(detection: VisionDetection, confidence_score: float) -> f
 def _detect_wooden_basket_local(image: np.ndarray) -> VisionDetection | None:
     h, w = image.shape[:2]
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([5, 35, 80]), np.array([38, 185, 255]))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+    mask = cv2.inRange(hsv, np.array([5, 60, 90]), np.array([38, 210, 255]))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8), iterations=2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8), iterations=1)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best: tuple[float, VisionDetection] | None = None
     for contour in contours:
         area_px = cv2.contourArea(contour)
-        if area_px < w * h * 0.010:
+        if area_px < w * h * 0.004:
             continue
         x, y, bw, bh = cv2.boundingRect(contour)
         if bw <= 0 or bh <= 0:
             continue
         width_norm = bw / float(w)
         height_norm = bh / float(h)
-        if width_norm < 0.12 or height_norm < 0.12:
+        if width_norm < 0.10 or height_norm < 0.09:
             continue
-        if width_norm > 0.62 or height_norm > 0.62:
+        if width_norm > 0.72 or height_norm > 0.72:
             continue
         x_top = x / float(w)
         y_top = y / float(h)
         x_center = (x + bw / 2.0) / float(w)
         y_center = (y + bh / 2.0) / float(h)
         y_bottom = (y + bh) / float(h)
-        if y_top < 0.38 or y_center < 0.44 or y_center > 0.88 or y_bottom < 0.62 or y_bottom > 0.98:
+        if y_top < 0.33 or y_center < 0.38 or y_center > 0.90 or y_bottom < 0.48 or y_bottom > 1.01:
             continue
         aspect = bw / float(bh)
         if aspect < 0.45 or aspect > 3.5:
@@ -421,19 +421,33 @@ def _detect_wooden_basket_local(image: np.ndarray) -> VisionDetection | None:
         if hull_area <= 0:
             continue
         solidity = min(1.0, area_px / hull_area)
+        hsv_patch = hsv[y : y + bh, x : x + bw]
+        raw_wood = (
+            (hsv_patch[:, :, 0] >= 5)
+            & (hsv_patch[:, :, 0] <= 38)
+            & (hsv_patch[:, :, 1] >= 60)
+            & (hsv_patch[:, :, 1] <= 210)
+            & (hsv_patch[:, :, 2] >= 90)
+        )
+        raw_wood_ratio = float(np.count_nonzero(raw_wood)) / max(1, bw * bh)
+        mean_value = float(np.mean(hsv_patch[:, :, 2])) if hsv_patch.size else 0.0
+        if raw_wood_ratio < 0.12:
+            continue
+        if y_top >= 0.58 and mean_value < 130.0 and raw_wood_ratio < 0.24:
+            continue
         approx = cv2.approxPolyDP(contour, 0.04 * cv2.arcLength(contour, True), True)
         polygon_score = 1.0 if 4 <= len(approx) <= 10 else 0.55
         size_score = min(1.0, area_px / float(w * h * 0.08))
-        lower_score = min(1.0, max(0.0, (y_bottom - 0.58) / 0.34))
-        center_score = 1.0 - min(1.0, abs(x_center - 0.5) * 1.2)
+        lower_score = min(1.0, max(0.0, (y_bottom - 0.46) / 0.42))
+        center_score = 1.0 - min(1.0, abs(x_center - 0.5) * 1.5)
         left_table_score = 1.0 - min(1.0, max(0.0, x_top - 0.55) / 0.30)
         score = (
-            0.22 * solidity
+            0.24 * solidity
             + 0.18 * polygon_score
-            + 0.22 * size_score
-            + 0.28 * lower_score
-            + 0.04 * center_score
-            + 0.06 * left_table_score
+            + 0.30 * size_score
+            + 0.16 * lower_score
+            + 0.10 * center_score
+            + 0.02 * left_table_score
         )
         detection = VisionDetection(
             label="basket",
