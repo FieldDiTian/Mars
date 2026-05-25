@@ -26,6 +26,7 @@ except Exception:
 
 from brain_client.skill_types import Interface, InterfaceType, RobotState, RobotStateType, Skill, SkillResult
 from skills import _cube_vision
+from skills._bt import Action, Fallback, NodeResult, Retry, Sequence
 
 _cube_vision = importlib.reload(_cube_vision)
 VisionDetection = _cube_vision.VisionDetection
@@ -170,253 +171,308 @@ class DropCubeInBasket(Skill):
     ):
         """Drop the currently held cube into a basket.
 
+        BT structure (Sequence — all nodes must succeed):
+          check_interfaces
+          → check_holding                   — fail early if gripper clearly empty
+          → arm_carry_pose                  — joint-space carry pose, head down
+          → find_and_align_basket           — scan + base align until basket centred
+          → estimate_and_check_ik           — depth-assisted drop pose; IK pre-check
+          → move_above_basket               — cartesian to above_z
+          → Fallback(wrist_refine_move,     — nudge laterally via wrist cam; OR
+                     noop)                    skip if basket already centred
+          → lower_to_release                — descend to release_z
+          → open_and_release                — open gripper; wiggle if still held
+          → lift_after_release              — raise to above_z
+          → Fallback(verify_drop_primary,   — wrist/main cam verify cube gone; OR
+                     verify_drop_retry)       re-descend and release once more
+
+        All validation is sensor-based (effort, wrist cam, main cam).
+        No operator interaction.
+
         Args:
-            forward_offset_m: Retry adjustment in meters; positive drops farther forward.
-            lateral_offset_m: Retry adjustment in meters; positive shifts left in base_link.
+            forward_offset_m: Positive drops farther forward.
+            lateral_offset_m: Positive shifts drop left in base_link.
             basket_height_m: Approximate basket rim height above the floor.
-            max_scan_steps: Number of rotate-and-detect attempts before giving up.
-            require_grasp: If True, fail early when the gripper is clearly empty.
-            strict_verification: If True, uncertain post-drop verification is failure.
+            max_scan_steps: Rotate-and-detect attempts before giving up.
+            require_grasp: Fail early if gripper is clearly empty.
+            strict_verification: Uncertain post-drop verification counts as failure.
         """
         self._cancelled = False
         self._post_release_pose: dict[str, float] | None = None
         self._last_basket_range = None
         self._start_debug_run()
-        if not self._interfaces_ready():
-            return "Required robot interfaces are not available", SkillResult.FAILURE
+
+        ctx: dict = {
+            "forward_offset_m": float(forward_offset_m),
+            "lateral_offset_m": float(lateral_offset_m),
+            "basket_height_m": float(basket_height_m),
+            "max_scan_steps": max(1, int(max_scan_steps)),
+            "require_grasp": bool(require_grasp),
+            "strict_verification": bool(strict_verification),
+            "result_message": None,
+        }
 
         if self._debug_run_dir is not None:
             self._feedback(f"Debug snapshots: {self._debug_run_dir}")
 
-        if require_grasp:
-            previous_wrist = self.wrist_image
-            self._wait_for_fresh_image("wrist_image", previous_wrist, timeout_s=1.0)
-            held, clear_empty, detail = self._holding_state()
-            if clear_empty and not held:
-                self._save_debug_snapshot("no_cube_held")
-                return f"NO_CUBE_HELD: No cube is held in the gripper ({detail})", SkillResult.FAILURE
+        bt = Sequence([
+            Action(lambda: self._bta_check_interfaces(ctx), "check_interfaces"),
+            Action(lambda: self._bta_check_holding(ctx), "check_holding"),
+            Action(lambda: self._bta_arm_carry_pose(ctx), "arm_carry_pose"),
+            Action(lambda: self._bta_find_and_align_basket(ctx), "find_basket"),
+            Action(lambda: self._bta_estimate_and_check_ik(ctx), "estimate_ik"),
+            Action(lambda: self._bta_move_above_basket(ctx), "above_basket"),
+            Fallback([
+                Action(lambda: self._bta_wrist_refine_move(ctx), "wrist_refine"),
+                Action(lambda: NodeResult.ok("no wrist refinement"), "noop"),
+            ], "wrist_or_noop"),
+            Action(lambda: self._bta_lower_to_release(ctx), "lower"),
+            Action(lambda: self._bta_open_and_release(ctx), "open_release"),
+            Action(lambda: self._bta_lift_after_release(ctx), "lift"),
+            Fallback([
+                Action(lambda: self._bta_verify_drop_primary(ctx), "verify_primary"),
+                Action(lambda: self._bta_verify_drop_retry(ctx), "verify_retry"),
+            ], "drop_verification"),
+        ], "drop_cube_in_basket")
 
+        result = bt.tick()
+        if self._cancelled:
+            return "Drop cube cancelled", SkillResult.CANCELLED
+        msg = ctx.get("result_message") or result.detail
+        return msg, SkillResult.SUCCESS if result.succeeded else SkillResult.FAILURE
+
+    # ── BT action nodes ────────────────────────────────────────────────────
+
+    def _bta_check_interfaces(self, ctx: dict) -> NodeResult:
+        if not self._interfaces_ready():
+            return NodeResult.fail("Required robot interfaces are not available")
+        return NodeResult.ok("interfaces ready")
+
+    def _bta_check_holding(self, ctx: dict) -> NodeResult:
+        if not ctx["require_grasp"]:
+            return NodeResult.ok("grasp check skipped")
+        prev = self.wrist_image
+        self._wait_for_fresh_image("wrist_image", prev, timeout_s=1.0)
+        held, clear_empty, detail = self._holding_state()
+        if clear_empty and not held:
+            self._save_debug_snapshot("no_cube_held")
+            return NodeResult.fail(f"NO_CUBE_HELD: ({detail})")
+        return NodeResult.ok(f"cube held: {detail}")
+
+    def _bta_arm_carry_pose(self, ctx: dict) -> NodeResult:
         self._feedback("Move arm to lifted carry pose")
         if not self._prepare_arm_for_basket_search():
             self._save_debug_snapshot("arm_init_failed")
-            return "ARM_INIT_FAILED: Could not move arm to lifted carry pose", SkillResult.FAILURE
+            return NodeResult.fail("ARM_INIT_FAILED: Could not move arm to lifted carry pose")
         self._save_debug_snapshot("lifted_carry_pose")
-
-        previous_main = self.main_image
+        prev = self.main_image
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.6)
-        self._wait_for_fresh_image("main_image", previous_main, timeout_s=1.0)
+        self._wait_for_fresh_image("main_image", prev, timeout_s=1.0)
         self._save_debug_snapshot("fresh_main_before_basket_detection")
+        return NodeResult.ok("arm carry pose ready")
 
+    def _bta_find_and_align_basket(self, ctx: dict) -> NodeResult:
         self._feedback("Find basket")
-        detection = self._find_and_align_basket(max_scan_steps=max(1, int(max_scan_steps)))
+        detection = self._find_and_align_basket(max_scan_steps=ctx["max_scan_steps"])
         if self._cancelled:
-            return "Drop cube cancelled", SkillResult.CANCELLED
+            ctx["result_message"] = "Drop cube cancelled"
+            return NodeResult.fail("cancelled")
         if detection is None:
             self._save_debug_snapshot("basket_not_found")
-            return "BASKET_NOT_FOUND: No basket detected", SkillResult.FAILURE
-
+            return NodeResult.fail("BASKET_NOT_FOUND: No basket detected")
         annotated = annotate_detection(self.main_image, detection)
         self._feedback(f"Basket detected: {detection.as_dict()}", annotated)
         self._save_debug_snapshot("basket_detected", basket_detection=detection)
+        ctx["detection"] = detection
+        return NodeResult.ok(f"basket found {detection.as_dict()}")
 
-        final_depth_sample = self._basket_depth_sample(detection, timeout_s=0.35)
-        final_band, final_range_detail = self._basket_range_band(detection, final_depth_sample)
+    def _bta_estimate_and_check_ik(self, ctx: dict) -> NodeResult:
+        detection = ctx["detection"]
+        depth_sample = self._basket_depth_sample(detection, timeout_s=0.35)
+        band, range_detail = self._basket_range_band(detection, depth_sample)
         x, y, release_z = self._estimate_drop_pose(
             detection=detection,
-            basket_height_m=basket_height_m,
-            forward_offset_m=forward_offset_m,
-            lateral_offset_m=lateral_offset_m,
-            depth_sample=final_depth_sample,
+            basket_height_m=ctx["basket_height_m"],
+            forward_offset_m=ctx["forward_offset_m"],
+            lateral_offset_m=ctx["lateral_offset_m"],
+            depth_sample=depth_sample,
         )
         above_z = max(self.SAFE_Z, release_z + 0.075)
-        self.logger.info(f"[DropCubeInBasket] estimated pose x={x:.3f}, y={y:.3f}, release_z={release_z:.3f}")
+        self.logger.info(f"[DropCubeInBasket] pose x={x:.3f} y={y:.3f} release_z={release_z:.3f}")
         target_pose = {
-            "x": x,
-            "y": y,
-            "release_z": release_z,
-            "above_z": above_z,
-            "wrist_pitch": self.PITCH_DOWN,
-            "range_band": final_band,
-            "range_detail": final_range_detail,
-            "depth_sample": final_depth_sample,
+            "x": x, "y": y, "release_z": release_z, "above_z": above_z,
+            "wrist_pitch": self.PITCH_DOWN, "range_band": band,
+            "range_detail": range_detail, "depth_sample": depth_sample,
         }
         self._save_debug_snapshot("estimated_drop_pose", basket_detection=detection, target_pose=target_pose)
-
         if not self._pose_is_reachable(x, y, above_z) or not self._pose_is_reachable(x, y, release_z):
             self._save_debug_snapshot("ik_failed", basket_detection=detection, target_pose=target_pose)
-            return f"IK_FAILED: Estimated basket pose is unreachable x={x:.3f}, y={y:.3f}, z={release_z:.3f}", SkillResult.FAILURE
+            return NodeResult.fail(f"IK_FAILED: unreachable x={x:.3f} y={y:.3f} z={release_z:.3f}")
+        ctx.update({"x": x, "y": y, "release_z": release_z, "above_z": above_z, "target_pose": target_pose})
+        return NodeResult.ok(f"IK ok x={x:.3f} y={y:.3f} z={release_z:.3f}")
 
+    def _bta_move_above_basket(self, ctx: dict) -> NodeResult:
         self._feedback("Move arm above basket")
+        x, y, above_z = ctx["x"], ctx["y"], ctx["above_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
         if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=above_z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=2.0,
-            blocking=True,
+            x=x, y=y, z=above_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=2.0, blocking=True,
         ):
             self._save_debug_snapshot("move_above_basket_failed", basket_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Could not move above basket", SkillResult.FAILURE
+            return NodeResult.fail("MOVE_FAILED: Could not move above basket")
         self._save_debug_snapshot("above_basket", basket_detection=detection, target_pose=target_pose)
+        return NodeResult.ok(f"above basket z={above_z:.3f}")
 
-        refined_x, refined_y, refined_target_pose = self._refine_drop_pose_from_wrist(
-            x=x,
-            y=y,
-            release_z=release_z,
-            above_z=above_z,
-            target_pose=target_pose,
-            basket_detection=detection,
+    def _bta_wrist_refine_move(self, ctx: dict) -> NodeResult:
+        x, y = ctx["x"], ctx["y"]
+        release_z, above_z = ctx["release_z"], ctx["above_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
+        rx, ry, refined_pose = self._refine_drop_pose_from_wrist(
+            x=x, y=y, release_z=release_z, above_z=above_z,
+            target_pose=target_pose, basket_detection=detection,
         )
-        if (refined_x, refined_y) != (x, y):
-            x, y, target_pose = refined_x, refined_y, refined_target_pose
-            self._feedback("Refine drop pose from wrist basket view")
-            if not self.manipulation.move_to_cartesian_pose(
-                x=x,
-                y=y,
-                z=above_z,
-                roll=self.ROLL,
-                pitch=self.PITCH_DOWN,
-                yaw=self.YAW_CENTER,
-                duration=1.0,
-                blocking=True,
-            ):
-                self._save_debug_snapshot("wrist_refine_move_failed", basket_detection=detection, target_pose=target_pose)
-                return "MOVE_FAILED: Could not move to wrist-refined basket pose", SkillResult.FAILURE
-            self._save_debug_snapshot("above_basket_wrist_refined", basket_detection=detection, target_pose=target_pose)
-
-        self._feedback("Lower slightly")
+        if (rx, ry) == (x, y):
+            return NodeResult.ok("wrist refine: no adjustment needed")
+        self._feedback("Refine drop pose from wrist basket view")
         if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=release_z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=1.0,
-            blocking=True,
+            x=rx, y=ry, z=above_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.0, blocking=True,
+        ):
+            self._save_debug_snapshot("wrist_refine_move_failed", basket_detection=detection, target_pose=refined_pose)
+            return NodeResult.fail("MOVE_FAILED: wrist-refined move failed")
+        ctx["x"], ctx["y"], ctx["target_pose"] = rx, ry, refined_pose
+        self._save_debug_snapshot("above_basket_wrist_refined", basket_detection=detection, target_pose=refined_pose)
+        return NodeResult.ok(f"wrist refined to x={rx:.3f} y={ry:.3f}")
+
+    def _bta_lower_to_release(self, ctx: dict) -> NodeResult:
+        self._feedback("Lower slightly")
+        x, y, release_z = ctx["x"], ctx["y"], ctx["release_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
+        if not self.manipulation.move_to_cartesian_pose(
+            x=x, y=y, z=release_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.0, blocking=True,
         ):
             self._save_debug_snapshot("lower_to_release_failed", basket_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Could not lower to release height", SkillResult.FAILURE
+            return NodeResult.fail("MOVE_FAILED: Could not lower to release height")
         self._save_debug_snapshot("at_release_height_before_open", basket_detection=detection, target_pose=target_pose)
+        return NodeResult.ok(f"at release z={release_z:.3f}")
 
+    def _bta_open_and_release(self, ctx: dict) -> NodeResult:
         self._feedback("Open gripper")
+        x, y, release_z, above_z = ctx["x"], ctx["y"], ctx["release_z"], ctx["above_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
         opened = self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.7, blocking=True)
-        opened_at_pose = self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=release_z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=0.7,
-            blocking=True,
-            gripper_position=self.GRIPPER_OPEN_POSITION,
-        )
-        opened = opened or opened_at_pose
+        opened = self.manipulation.move_to_cartesian_pose(
+            x=x, y=y, z=release_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=0.7, blocking=True, gripper_position=self.GRIPPER_OPEN_POSITION,
+        ) or opened
         if not opened:
             self._save_debug_snapshot("gripper_open_failed", basket_detection=detection, target_pose=target_pose)
-            return "GRIPPER_FAILED: Gripper open failed", SkillResult.FAILURE
-        held_after_open, _, open_detail = self._holding_state()
-        if held_after_open:
-            self._feedback(f"Open gripper retry: {open_detail}")
+            return NodeResult.fail("GRIPPER_FAILED: Gripper open failed")
+        held_after, _, open_detail = self._holding_state()
+        if held_after:
+            self._feedback(f"Still held after open — retrying: {open_detail}")
             self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=1.0, blocking=True)
             self.manipulation.move_to_cartesian_pose(
-                x=x,
-                y=y,
-                z=release_z,
-                roll=self.ROLL,
-                pitch=self.PITCH_DOWN,
-                yaw=self.YAW_CENTER,
-                duration=0.8,
-                blocking=True,
-                gripper_position=self.GRIPPER_OPEN_POSITION,
+                x=x, y=y, z=release_z,
+                roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+                duration=0.8, blocking=True, gripper_position=self.GRIPPER_OPEN_POSITION,
             )
             self._save_debug_snapshot("after_open_retry", basket_detection=detection, target_pose=target_pose)
-            held_after_retry, _, retry_detail = self._holding_state()
-            if held_after_retry:
-                self._feedback(f"Release wiggle because cube still appears held: {retry_detail}")
+            held_retry, _, retry_detail = self._holding_state()
+            if held_retry:
+                self._feedback(f"Release wiggle: {retry_detail}")
                 self._release_wiggle_over_basket(
-                    x=x,
-                    y=y,
-                    release_z=release_z,
-                    above_z=above_z,
-                    basket_detection=detection,
-                    target_pose=target_pose,
+                    x=x, y=y, release_z=release_z, above_z=above_z,
+                    basket_detection=detection, target_pose=target_pose,
                 )
-
         self._feedback("Wait for cube to drop")
         time.sleep(0.9)
         self._save_debug_snapshot("after_open_wait", basket_detection=detection, target_pose=target_pose)
+        return NodeResult.ok("gripper opened")
 
+    def _bta_lift_after_release(self, ctx: dict) -> NodeResult:
         self._feedback("Lift arm")
+        x, y, above_z = ctx["x"], ctx["y"], ctx["above_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
         lift_pose = self._post_release_pose or {"x": x, "y": y, "z": above_z}
         if not self.manipulation.move_to_cartesian_pose(
-            x=lift_pose["x"],
-            y=lift_pose["y"],
-            z=lift_pose["z"],
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=1.2,
-            blocking=True,
-            gripper_position=self.GRIPPER_OPEN_POSITION,
+            x=lift_pose["x"], y=lift_pose["y"], z=lift_pose["z"],
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.2, blocking=True, gripper_position=self.GRIPPER_OPEN_POSITION,
         ):
             self._save_debug_snapshot("lift_after_release_failed", basket_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Lift after release failed", SkillResult.FAILURE
+            return NodeResult.fail("MOVE_FAILED: Lift after release failed")
         self._save_debug_snapshot("after_release_lift", basket_detection=detection, target_pose=target_pose)
+        return NodeResult.ok(f"lifted to z={lift_pose['z']:.3f}")
 
+    def _bta_verify_drop_primary(self, ctx: dict) -> NodeResult:
         self._feedback("Check whether cube left gripper and is in basket area")
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
+        strict = ctx["strict_verification"]
         verified, clear_still_held, detail = self._verify_drop()
         self._save_debug_snapshot("verify_drop", basket_detection=detection, target_pose=target_pose)
-        if not verified and clear_still_held:
-            self._feedback(f"Cube still appears held; retry release over basket: {detail}")
-            if self.manipulation.move_to_cartesian_pose(
-                x=x,
-                y=y,
-                z=release_z,
-                roll=self.ROLL,
-                pitch=self.PITCH_DOWN,
-                yaw=self.YAW_CENTER,
-                duration=1.0,
-                blocking=True,
-                gripper_position=self.GRIPPER_OPEN_POSITION,
-            ):
-                self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.8, blocking=True)
-                self._release_wiggle_over_basket(
-                    x=x,
-                    y=y,
-                    release_z=release_z,
-                    above_z=above_z,
-                    basket_detection=detection,
-                    target_pose=target_pose,
-                )
-                time.sleep(0.7)
-                self._save_debug_snapshot("after_verify_release_retry", basket_detection=detection, target_pose=target_pose)
-                retry_lift_pose = self._post_release_pose or {"x": x, "y": y, "z": above_z}
-                self.manipulation.move_to_cartesian_pose(
-                    x=retry_lift_pose["x"],
-                    y=retry_lift_pose["y"],
-                    z=retry_lift_pose["z"],
-                    roll=self.ROLL,
-                    pitch=self.PITCH_DOWN,
-                    yaw=self.YAW_CENTER,
-                    duration=1.2,
-                    blocking=True,
-                    gripper_position=self.GRIPPER_OPEN_POSITION,
-                )
-                self._save_debug_snapshot("after_verify_release_retry_lift", basket_detection=detection, target_pose=target_pose)
-                verified, clear_still_held, detail = self._verify_drop()
-                self._save_debug_snapshot("verify_drop_after_release_retry", basket_detection=detection, target_pose=target_pose)
         if verified:
-            return f"DROP_SUCCESS: Cube released into basket area ({detail})", SkillResult.SUCCESS
+            ctx["result_message"] = f"DROP_SUCCESS: Cube released into basket area ({detail})"
+            return NodeResult.ok(ctx["result_message"])
         if clear_still_held:
-            return f"DROP_VERIFY_FAILED: Cube may still be in gripper ({detail})", SkillResult.FAILURE
-        if strict_verification:
-            return f"DROP_UNCERTAIN: Could not verify cube in basket ({detail})", SkillResult.FAILURE
-        return f"DROP_SUCCESS_UNCERTAIN: Gripper opened and drop motion completed, but visual verification is uncertain ({detail})", SkillResult.SUCCESS
+            # Signal retry node
+            ctx["verify_still_held"] = True
+            ctx["verify_detail"] = detail
+            return NodeResult.fail(f"cube still held: {detail}")
+        if strict:
+            ctx["result_message"] = f"DROP_UNCERTAIN: Could not verify cube in basket ({detail})"
+            return NodeResult.fail(ctx["result_message"])
+        ctx["result_message"] = f"DROP_SUCCESS_UNCERTAIN: motion completed, verification uncertain ({detail})"
+        return NodeResult.ok(ctx["result_message"])
+
+    def _bta_verify_drop_retry(self, ctx: dict) -> NodeResult:
+        """Only runs when _bta_verify_drop_primary found the cube still held."""
+        x, y = ctx["x"], ctx["y"]
+        release_z, above_z = ctx["release_z"], ctx["above_z"]
+        detection, target_pose = ctx["detection"], ctx["target_pose"]
+        strict = ctx["strict_verification"]
+        first_detail = ctx.get("verify_detail", "")
+        self._feedback(f"Cube still appears held; retry release: {first_detail}")
+        if self.manipulation.move_to_cartesian_pose(
+            x=x, y=y, z=release_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.0, blocking=True, gripper_position=self.GRIPPER_OPEN_POSITION,
+        ):
+            self.manipulation.open_gripper(percent=self.GRIPPER_OPEN_PERCENT, duration=0.8, blocking=True)
+            self._release_wiggle_over_basket(
+                x=x, y=y, release_z=release_z, above_z=above_z,
+                basket_detection=detection, target_pose=target_pose,
+            )
+            time.sleep(0.7)
+            self._save_debug_snapshot("after_verify_release_retry", basket_detection=detection, target_pose=target_pose)
+            retry_lift = self._post_release_pose or {"x": x, "y": y, "z": above_z}
+            self.manipulation.move_to_cartesian_pose(
+                x=retry_lift["x"], y=retry_lift["y"], z=retry_lift["z"],
+                roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+                duration=1.2, blocking=True, gripper_position=self.GRIPPER_OPEN_POSITION,
+            )
+            self._save_debug_snapshot("after_verify_release_retry_lift", basket_detection=detection, target_pose=target_pose)
+        verified, clear_still_held, detail = self._verify_drop()
+        self._save_debug_snapshot("verify_drop_after_release_retry", basket_detection=detection, target_pose=target_pose)
+        combined = f"{first_detail}; retry={detail}"
+        if verified:
+            ctx["result_message"] = f"DROP_SUCCESS: Cube released after retry ({combined})"
+            return NodeResult.ok(ctx["result_message"])
+        if clear_still_held:
+            ctx["result_message"] = f"DROP_VERIFY_FAILED: Cube may still be in gripper ({combined})"
+            return NodeResult.fail(ctx["result_message"])
+        if strict:
+            ctx["result_message"] = f"DROP_UNCERTAIN: Could not verify cube in basket ({combined})"
+            return NodeResult.fail(ctx["result_message"])
+        ctx["result_message"] = f"DROP_SUCCESS_UNCERTAIN: motion completed, verification uncertain ({combined})"
+        return NodeResult.ok(ctx["result_message"])
 
     def cancel(self):
         self._cancelled = True

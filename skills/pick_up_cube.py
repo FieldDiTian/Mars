@@ -17,6 +17,7 @@ from pathlib import Path
 from brain_client.skill_types import Interface, InterfaceType, RobotState, RobotStateType, Skill, SkillResult
 from skills import _cube_vision
 from skills._cube_vision import VisionDetection, annotate_detection, detect_cube, detect_cubes, detect_wooden_basket
+from skills._bt import Action, Fallback, NodeResult, Retry, Sequence
 
 
 class PickUpCube(Skill):
@@ -166,264 +167,351 @@ class PickUpCube(Skill):
     ):
         """Find and pick up a floor cube.
 
+        BT structure (Sequence — all nodes must succeed):
+          check_interfaces
+          → Retry(arm_safe_initial, 2)       — reboot servos on joint_target_not_reached
+          → camera_clear
+          → head_and_boundary               — tilt head, verify white ground visible
+          → find_and_align                  — scan + base align until cube centred
+          → pregrasp                        — IK-checked move to pre-grasp XY/Z
+          → Fallback(wrist_pregrasp_ok,     — refine via wrist cam; OR
+                     recover_and_repregrasp)  recover with wheels then redo
+          → descend                         — straight-line Z drop to grasp height
+          → Fallback(close_readiness_strict,— wrist must see cube near gripper; OR
+                     close_readiness_lenient) lenient check if partially visible
+          → close_gripper                   — close at strength; fallback to joint cmd
+          → lift                            — raise to LIFT_Z
+          → Fallback(verify_primary,        — effort+wrist verify; OR
+                     verify_retry)            re-descend and close once more
+
+        All validation is sensor-based (effort, FK pose, wrist camera).
+        No operator interaction.
+
         Args:
-            forward_offset_m: Retry adjustment in meters; positive grasps farther forward.
-            lateral_offset_m: Retry adjustment in meters; positive shifts left in base_link.
-            grasp_z_offset_m: Retry adjustment in meters; negative descends lower.
-            close_strength: Extra closing radians beyond neutral closed position.
-            cube_size_m: Approximate cube side length, used for grasp height.
-            max_scan_steps: Number of rotate-and-detect attempts before giving up.
-            strict_verification: If True, uncertain grasp verification gets a second look before success.
-            fast_execution: Accepted for agent compatibility; this baseline performs one fresh attempt.
+            forward_offset_m: Positive shifts grasp forward.
+            lateral_offset_m: Positive shifts grasp left in base_link.
+            grasp_z_offset_m: Negative descends lower.
+            close_strength: Gripper close strength (0.05–0.45).
+            cube_size_m: Approximate cube side, used for grasp height.
+            max_scan_steps: Rotate-and-detect attempts before giving up.
+            strict_verification: Second-look on uncertain grasp before success.
+            fast_execution: Accepted for agent compatibility; not used internally.
         """
         self._cancelled = False
         self._start_debug_run()
         close_strength = max(0.05, min(0.45, float(close_strength)))
 
-        if not self._interfaces_ready():
-            return "Required robot interfaces are not available", SkillResult.FAILURE
+        ctx: dict = {
+            "close_strength": close_strength,
+            "cube_size_m": float(cube_size_m),
+            "forward_offset_m": float(forward_offset_m),
+            "lateral_offset_m": float(lateral_offset_m),
+            "grasp_z_offset_m": float(grasp_z_offset_m),
+            "max_scan_steps": max(1, int(max_scan_steps)),
+            "strict_verification": bool(strict_verification),
+            "result_message": None,
+        }
+
         if self._debug_run_dir is not None:
             self._feedback(f"Debug snapshots: {self._debug_run_dir}")
 
+        bt = Sequence([
+            Action(lambda: self._bta_check_interfaces(ctx), "check_interfaces"),
+            Retry(
+                Action(lambda: self._bta_safe_initial(ctx), "arm_safe_initial"),
+                max_attempts=2,
+            ),
+            Action(lambda: self._bta_camera_clear(ctx), "camera_clear"),
+            Action(lambda: self._bta_head_and_boundary(ctx), "head_boundary"),
+            Action(lambda: self._bta_find_and_align(ctx), "find_and_align"),
+            Action(lambda: self._bta_pregrasp(ctx), "pregrasp"),
+            Fallback([
+                Action(lambda: self._bta_wrist_pregrasp_ok(ctx), "wrist_pregrasp_ok"),
+                Action(lambda: self._bta_recover_and_repregrasp(ctx), "recover_pregrasp"),
+            ], "wrist_or_recover"),
+            Action(lambda: self._bta_descend(ctx), "descend"),
+            Fallback([
+                Action(lambda: self._bta_close_readiness_strict(ctx), "wrist_close_strict"),
+                Action(lambda: self._bta_close_readiness_lenient(ctx), "wrist_close_lenient"),
+            ], "close_readiness"),
+            Action(lambda: self._bta_close_gripper(ctx), "close_gripper"),
+            Action(lambda: self._bta_lift(ctx), "lift"),
+            Fallback([
+                Action(lambda: self._bta_verify_primary(ctx), "verify_primary"),
+                Action(lambda: self._bta_verify_retry(ctx), "verify_retry"),
+            ], "grasp_verification"),
+        ], "pick_up_cube")
+
+        result = bt.tick()
+        if self._cancelled:
+            return "Pick up cube cancelled", SkillResult.CANCELLED
+        msg = ctx.get("result_message") or result.detail
+        return msg, SkillResult.SUCCESS if result.succeeded else SkillResult.FAILURE
+
+    # ── BT action nodes ────────────────────────────────────────────────────
+
+    def _bta_check_interfaces(self, ctx: dict) -> NodeResult:
+        if not self._interfaces_ready():
+            return NodeResult.fail("Required robot interfaces are not available")
+        return NodeResult.ok("interfaces ready")
+
+    def _bta_safe_initial(self, ctx: dict) -> NodeResult:
         self._feedback("Move gripper to safe lifted initial pose")
-        safe_initial, safe_detail = self.move_to_safe_initial_pose()
-        if not safe_initial and "joint_target_not_reached" in safe_detail:
-            self._feedback("Safe init joint command did not move arm; reboot arm servos once")
+        ok, detail = self.move_to_safe_initial_pose()
+        if not ok and "joint_target_not_reached" in detail:
+            self._feedback("Safe init failed — rebooting arm servos once")
             try:
                 if self.manipulation.reboot_servos():
                     time.sleep(1.0)
-                    safe_initial, safe_detail = self.move_to_safe_initial_pose()
+                    ok, detail = self.move_to_safe_initial_pose()
             except Exception as exc:
-                self.logger.warning(f"[PickUpCube] automatic arm reboot during safe init failed: {exc}")
-        if not safe_initial:
+                self.logger.warning(f"[PickUpCube] reboot during safe init failed: {exc}")
+        if not ok:
             self._save_debug_snapshot("safe_initial_failed")
-            return f"ARM_INIT_FAILED_UNSAFE_GRIPPER_HEIGHT: {safe_detail}", SkillResult.FAILURE
+            return NodeResult.fail(f"ARM_INIT_FAILED_UNSAFE_GRIPPER_HEIGHT: {detail}")
         self._save_debug_snapshot("safe_initial")
+        return NodeResult.ok("safe initial")
 
+    def _bta_camera_clear(self, ctx: dict) -> NodeResult:
         self._feedback("Move arm out of main camera view")
         if not self.move_to_main_camera_clear_pose():
             self._save_debug_snapshot("main_camera_clear_failed")
-            return "ARM_INIT_FAILED_MAIN_CAMERA_BLOCKED: Could not move arm to main-camera-clear pose", SkillResult.FAILURE
+            return NodeResult.fail("ARM_INIT_FAILED_MAIN_CAMERA_BLOCKED")
         self._save_debug_snapshot("main_camera_clear")
+        return NodeResult.ok("camera clear")
 
+    def _bta_head_and_boundary(self, ctx: dict) -> NodeResult:
         self._feedback("Tilt head down to look for cube")
-        previous_main_image = self.main_image
+        prev = self.main_image
         self.head.set_position(self.HEAD_FLOOR_DEG)
         time.sleep(0.8)
-        self._wait_for_fresh_image("main_image", previous_main_image, timeout_s=1.0)
+        self._wait_for_fresh_image("main_image", prev, timeout_s=1.0)
         self._save_debug_snapshot("fresh_main_before_boundary_check")
-
-        boundary_ok, boundary_detail = self._recover_to_white_ground_if_needed()
-        if not boundary_ok:
+        ok, detail = self._recover_to_white_ground_if_needed()
+        if not ok:
             self._save_debug_snapshot("white_ground_boundary_failed")
-            return f"WHITE_GROUND_NOT_VISIBLE: {boundary_detail}", SkillResult.FAILURE
+            return NodeResult.fail(f"WHITE_GROUND_NOT_VISIBLE: {detail}")
+        return NodeResult.ok("white ground ok")
 
+    def _bta_find_and_align(self, ctx: dict) -> NodeResult:
         self._feedback("Detect cube")
-        detection, detection_failure = self._find_and_align_cube(max_scan_steps=max(1, int(max_scan_steps)))
+        detection, failure = self._find_and_align_cube(max_scan_steps=ctx["max_scan_steps"])
         if self._cancelled:
-            return "Pick up cube cancelled", SkillResult.CANCELLED
+            ctx["result_message"] = "Pick up cube cancelled"
+            return NodeResult.fail("cancelled")
         if detection is None:
             self._save_debug_snapshot("cube_not_found")
-            return detection_failure or "CUBE_NOT_FOUND: No cube detected on white ground", SkillResult.FAILURE
-
+            return NodeResult.fail(failure or "CUBE_NOT_FOUND: No cube detected on white ground")
         annotated = annotate_detection(self.main_image, detection)
         self._feedback(f"Cube detected: {detection.as_dict()}", annotated)
         self._save_debug_snapshot("cube_detected", target_detection=detection)
+        ctx["detection"] = detection
+        return NodeResult.ok(f"cube found {detection.as_dict()}")
 
-        pregrasp_ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
+    def _bta_pregrasp(self, ctx: dict) -> NodeResult:
+        detection = ctx["detection"]
+        ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
             detection=detection,
-            cube_size_m=cube_size_m,
-            forward_offset_m=forward_offset_m,
-            lateral_offset_m=lateral_offset_m,
-            grasp_z_offset_m=grasp_z_offset_m,
+            cube_size_m=ctx["cube_size_m"],
+            forward_offset_m=ctx["forward_offset_m"],
+            lateral_offset_m=ctx["lateral_offset_m"],
+            grasp_z_offset_m=ctx["grasp_z_offset_m"],
         )
-        if not pregrasp_ok:
-            return failure, SkillResult.FAILURE
+        if not ok:
+            return NodeResult.fail(failure)
+        ctx.update({"x": x, "y": y, "grasp_z": grasp_z, "target_pose": target_pose})
+        return NodeResult.ok(f"pregrasp x={x:.3f} y={y:.3f} z={grasp_z:.3f}")
 
-        x, y, wrist_detail, wrist_ready = self._refine_pregrasp_from_wrist(
-            x=x,
-            y=y,
-            z=self.PRE_GRASP_Z,
-            target_detection=detection,
+    def _bta_wrist_pregrasp_ok(self, ctx: dict) -> NodeResult:
+        x, y = ctx["x"], ctx["y"]
+        detection = ctx["detection"]
+        x, y, detail, ready = self._refine_pregrasp_from_wrist(
+            x=x, y=y, z=self.PRE_GRASP_Z, target_detection=detection,
         )
-        target_pose.update({"x": x, "y": y, "wrist_refine": wrist_detail, "wrist_ready": wrist_ready})
-        self._feedback(f"Wrist pre-grasp check: {wrist_detail}")
-        self._save_debug_snapshot("after_wrist_pregrasp_refine", target_detection=detection, target_pose=target_pose)
-        if not wrist_ready:
-            recovered_detection, recovery_detail = self._recover_with_main_camera_and_wheels(
-                target_detection=detection,
-                reason="wrist_pregrasp_not_ready",
-            )
-            if recovered_detection is not None:
-                detection = recovered_detection
-                annotated = annotate_detection(self.main_image, detection)
-                self._feedback(f"Main-camera recovery cube: {detection.as_dict()}", annotated)
-                self._save_debug_snapshot("main_camera_recovered_cube", target_detection=detection)
-                pregrasp_ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
-                    detection=detection,
-                    cube_size_m=cube_size_m,
-                    forward_offset_m=forward_offset_m,
-                    lateral_offset_m=lateral_offset_m,
-                    grasp_z_offset_m=grasp_z_offset_m,
-                )
-                if not pregrasp_ok:
-                    return f"{failure}; recovery={recovery_detail}", SkillResult.FAILURE
-                x, y, wrist_detail, wrist_ready = self._refine_pregrasp_from_wrist(
-                    x=x,
-                    y=y,
-                    z=self.PRE_GRASP_Z,
-                    target_detection=detection,
-                )
-                target_pose.update({"x": x, "y": y, "wrist_refine": wrist_detail, "wrist_ready": wrist_ready})
-                self._feedback(f"Wrist pre-grasp check after main-camera recovery: {wrist_detail}")
-                self._save_debug_snapshot(
-                    "after_main_camera_recovery_wrist_refine",
-                    target_detection=detection,
-                    target_pose=target_pose,
-                )
-            else:
-                self._feedback(f"Main-camera recovery did not produce a grasp-ready cube: {recovery_detail}")
-        if not wrist_ready:
-            return f"WRIST_NOT_GRASP_READY: {wrist_detail}", SkillResult.FAILURE
+        ctx["x"], ctx["y"] = x, y
+        ctx["target_pose"].update({"x": x, "y": y, "wrist_refine": detail, "wrist_ready": ready})
+        self._feedback(f"Wrist pre-grasp check: {detail}")
+        self._save_debug_snapshot("after_wrist_pregrasp_refine", target_detection=detection, target_pose=ctx["target_pose"])
+        if ready:
+            return NodeResult.ok(f"wrist pregrasp ready: {detail}")
+        return NodeResult.fail(f"wrist not ready: {detail}")
 
+    def _bta_recover_and_repregrasp(self, ctx: dict) -> NodeResult:
+        detection = ctx["detection"]
+        recovered, recovery_detail = self._recover_with_main_camera_and_wheels(
+            target_detection=detection, reason="wrist_pregrasp_not_ready",
+        )
+        if recovered is None:
+            self._feedback(f"Main-camera recovery failed: {recovery_detail}")
+            return NodeResult.fail(f"WRIST_NOT_GRASP_READY: recovery={recovery_detail}")
+        ctx["detection"] = recovered
+        annotated = annotate_detection(self.main_image, recovered)
+        self._feedback(f"Main-camera recovery cube: {recovered.as_dict()}", annotated)
+        self._save_debug_snapshot("main_camera_recovered_cube", target_detection=recovered)
+        ok, x, y, grasp_z, target_pose, failure = self._move_to_pregrasp_from_detection(
+            detection=recovered,
+            cube_size_m=ctx["cube_size_m"],
+            forward_offset_m=ctx["forward_offset_m"],
+            lateral_offset_m=ctx["lateral_offset_m"],
+            grasp_z_offset_m=ctx["grasp_z_offset_m"],
+        )
+        if not ok:
+            return NodeResult.fail(f"{failure}; recovery={recovery_detail}")
+        ctx.update({"x": x, "y": y, "grasp_z": grasp_z, "target_pose": target_pose})
+        x, y, detail, ready = self._refine_pregrasp_from_wrist(
+            x=x, y=y, z=self.PRE_GRASP_Z, target_detection=recovered,
+        )
+        ctx["x"], ctx["y"] = x, y
+        ctx["target_pose"].update({"x": x, "y": y, "wrist_refine": detail, "wrist_ready": ready})
+        self._feedback(f"Wrist check after recovery: {detail}")
+        self._save_debug_snapshot("after_main_camera_recovery_wrist_refine", target_detection=recovered, target_pose=ctx["target_pose"])
+        if ready:
+            return NodeResult.ok(f"recovered and wrist ready: {detail}")
+        return NodeResult.fail(f"WRIST_NOT_GRASP_READY after recovery: {detail}")
+
+    def _bta_descend(self, ctx: dict) -> NodeResult:
         self._feedback("Descend")
-        previous_wrist_before_descent = self.wrist_image
+        x, y, grasp_z = ctx["x"], ctx["y"], ctx["grasp_z"]
+        detection = ctx["detection"]
+        prev_wrist = self.wrist_image
         if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=grasp_z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=1.2,
-            blocking=True,
-            gripper_position=self.GRIPPER_OPEN,
+            x=x, y=y, z=grasp_z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.2, blocking=True, gripper_position=self.GRIPPER_OPEN,
         ):
-            self._save_debug_snapshot("descent_failed", target_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Descent failed", SkillResult.FAILURE
-        self._wait_for_fresh_image("wrist_image", previous_wrist_before_descent, timeout_s=0.8)
-        self._save_debug_snapshot("at_grasp_height_before_close", target_detection=detection, target_pose=target_pose)
+            self._save_debug_snapshot("descent_failed", target_detection=detection, target_pose=ctx["target_pose"])
+            return NodeResult.fail("MOVE_FAILED: Descent failed")
+        self._wait_for_fresh_image("wrist_image", prev_wrist, timeout_s=0.8)
+        self._save_debug_snapshot("at_grasp_height_before_close", target_detection=detection, target_pose=ctx["target_pose"])
+        return NodeResult.ok(f"descended to z={grasp_z:.3f}")
+
+    def _bta_close_readiness_strict(self, ctx: dict) -> NodeResult:
+        x, y, grasp_z = ctx["x"], ctx["y"], ctx["grasp_z"]
+        detection = ctx["detection"]
         target_color = self._detection_color_name(detection)
-        pre_close_wrist = self._select_wrist_grasp_candidate(
-            self.wrist_image,
-            preferred_color=target_color,
-            allow_top_edge=True,
+        pre_close = self._select_wrist_grasp_candidate(self.wrist_image, preferred_color=target_color, allow_top_edge=True)
+        ready = self._wrist_detection_ready_to_close(pre_close)
+        ctx["pre_close_wrist"] = pre_close
+        if not ready:
+            x, y, pre_close, refine_detail, ready = self._refine_close_from_wrist(
+                x=x, y=y, pre_grasp_z=self.PRE_GRASP_Z, grasp_z=grasp_z,
+                current_detection=pre_close, target_detection=detection, target_pose=ctx["target_pose"],
+            )
+            ctx["x"], ctx["y"], ctx["pre_close_wrist"] = x, y, pre_close
+            if refine_detail:
+                self._feedback(f"Post-descent wrist refine: {refine_detail}")
+                ctx["target_pose"].update({"x": x, "y": y, "wrist_close_refine": refine_detail})
+        if ready:
+            return NodeResult.ok("wrist close check passed")
+        return NodeResult.fail("wrist cube not in strict close position")
+
+    def _bta_close_readiness_lenient(self, ctx: dict) -> NodeResult:
+        x, y = ctx["x"], ctx["y"]
+        detection = ctx["detection"]
+        pre_close = ctx.get("pre_close_wrist")
+        if self._wrist_detection_close_attempt_allowed(pre_close):
+            detail = pre_close.as_dict() if pre_close is not None else None
+            self._feedback(f"Wrist close check lenient; attempting with visible cube ({detail})")
+            ctx["target_pose"].update({"wrist_close_lenient": detail})
+            self._save_debug_snapshot("pre_close_wrist_lenient_close", target_detection=detection, target_pose=ctx["target_pose"])
+            return NodeResult.ok(f"lenient close allowed: {detail}")
+        # Not even lenient — abort; raise arm back to pre-grasp height first
+        detail = pre_close.as_dict() if pre_close is not None else None
+        self._feedback(f"Cannot close safely: wrist cube not visible near gripper ({detail})")
+        self._save_debug_snapshot("pre_close_wrist_not_ready", target_detection=detection, target_pose=ctx["target_pose"])
+        self.manipulation.move_to_cartesian_pose(
+            x=x, y=y, z=self.PRE_GRASP_Z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=0.8, blocking=True, gripper_position=self.GRIPPER_OPEN,
         )
-        ready_to_close = self._wrist_detection_ready_to_close(pre_close_wrist)
-        close_refine_detail = ""
-        if not ready_to_close:
-            x, y, pre_close_wrist, close_refine_detail, ready_to_close = self._refine_close_from_wrist(
-                x=x,
-                y=y,
-                pre_grasp_z=self.PRE_GRASP_Z,
-                grasp_z=grasp_z,
-                current_detection=pre_close_wrist,
-                target_detection=detection,
-                target_pose=target_pose,
-            )
-            if close_refine_detail:
-                self._feedback(f"Post-descent wrist refine: {close_refine_detail}")
-                target_pose.update({"x": x, "y": y, "wrist_close_refine": close_refine_detail})
+        return NodeResult.fail(f"WRIST_NOT_GRASP_READY_AFTER_DESCENT: wrist_cube={detail}")
 
-        if not ready_to_close and self._wrist_detection_close_attempt_allowed(pre_close_wrist):
-            detail = pre_close_wrist.as_dict() if pre_close_wrist is not None else None
-            self._feedback(f"Wrist close check is imperfect; attempting careful close with visible cube ({detail})")
-            target_pose.update({"wrist_close_lenient": detail})
-            self._save_debug_snapshot("pre_close_wrist_lenient_close", target_detection=detection, target_pose=target_pose)
-            ready_to_close = True
-
-        if not ready_to_close:
-            detail = pre_close_wrist.as_dict() if pre_close_wrist is not None else None
-            self._feedback(f"Cannot close safely: wrist cube is not visible near gripper ({detail})")
-            self._save_debug_snapshot("pre_close_wrist_not_ready", target_detection=detection, target_pose=target_pose)
-            self.manipulation.move_to_cartesian_pose(
-                x=x,
-                y=y,
-                z=self.PRE_GRASP_Z,
-                roll=self.ROLL,
-                pitch=self.PITCH_DOWN,
-                yaw=self.YAW_CENTER,
-                duration=0.8,
-                blocking=True,
-                gripper_position=self.GRIPPER_OPEN,
-            )
-            suffix = f"; close_refine={close_refine_detail}" if close_refine_detail else ""
-            return f"WRIST_NOT_GRASP_READY_AFTER_DESCENT: wrist_cube={detail}{suffix}", SkillResult.FAILURE
-
+    def _bta_close_gripper(self, ctx: dict) -> NodeResult:
         self._feedback("Close gripper")
-        closed = self.manipulation.close_gripper(strength=close_strength, duration=0.8, blocking=True)
+        x, y, grasp_z = ctx["x"], ctx["y"], ctx["grasp_z"]
+        cs = ctx["close_strength"]
+        detection = ctx["detection"]
+        closed = self.manipulation.close_gripper(strength=cs, duration=0.8, blocking=True)
         if not closed:
             closed = self.manipulation.move_to_cartesian_pose(
-                x=x,
-                y=y,
-                z=grasp_z,
-                roll=self.ROLL,
-                pitch=self.PITCH_DOWN,
-                yaw=self.YAW_CENTER,
-                duration=0.8,
-                blocking=True,
-                gripper_position=-abs(close_strength),
+                x=x, y=y, z=grasp_z,
+                roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+                duration=0.8, blocking=True, gripper_position=-abs(cs),
             )
         if not closed:
-            self._save_debug_snapshot("close_failed", target_detection=detection, target_pose=target_pose)
-            return "GRIPPER_FAILED: Gripper close failed", SkillResult.FAILURE
+            self._save_debug_snapshot("close_failed", target_detection=detection, target_pose=ctx["target_pose"])
+            return NodeResult.fail("GRIPPER_FAILED: Gripper close failed")
         time.sleep(0.4)
-        self._save_debug_snapshot("after_close", target_detection=detection, target_pose=target_pose)
+        self._save_debug_snapshot("after_close", target_detection=detection, target_pose=ctx["target_pose"])
+        return NodeResult.ok(f"gripper closed strength={cs:.2f}")
 
+    def _bta_lift(self, ctx: dict) -> NodeResult:
         self._feedback("Lift")
+        x, y, cs = ctx["x"], ctx["y"], ctx["close_strength"]
+        detection = ctx["detection"]
         if not self.manipulation.move_to_cartesian_pose(
-            x=x,
-            y=y,
-            z=self.LIFT_Z,
-            roll=self.ROLL,
-            pitch=self.PITCH_DOWN,
-            yaw=self.YAW_CENTER,
-            duration=1.3,
-            blocking=True,
-            gripper_position=-abs(close_strength),
+            x=x, y=y, z=self.LIFT_Z,
+            roll=self.ROLL, pitch=self.PITCH_DOWN, yaw=self.YAW_CENTER,
+            duration=1.3, blocking=True, gripper_position=-abs(cs),
         ):
-            self._save_debug_snapshot("lift_failed", target_detection=detection, target_pose=target_pose)
-            return "MOVE_FAILED: Lift failed", SkillResult.FAILURE
-        self._save_debug_snapshot("after_lift", target_detection=detection, target_pose=target_pose)
+            self._save_debug_snapshot("lift_failed", target_detection=detection, target_pose=ctx["target_pose"])
+            return NodeResult.fail("MOVE_FAILED: Lift failed")
+        self._save_debug_snapshot("after_lift", target_detection=detection, target_pose=ctx["target_pose"])
+        return NodeResult.ok(f"lifted to z={self.LIFT_Z:.3f}")
 
+    def _bta_verify_primary(self, ctx: dict) -> NodeResult:
         self._feedback("Verify grasp")
-        verified, clear_empty, detail = self._verify_grasp(close_strength=close_strength, target_detection=detection)
-        self._save_debug_snapshot("verify_grasp", target_detection=detection, target_pose=target_pose)
+        cs = ctx["close_strength"]
+        detection = ctx["detection"]
+        strict = ctx["strict_verification"]
+        verified, clear_empty, detail = self._verify_grasp(close_strength=cs, target_detection=detection)
+        self._save_debug_snapshot("verify_grasp", target_detection=detection, target_pose=ctx["target_pose"])
         if verified:
-            return f"GRASP_SUCCESS: Cube grasped ({detail})", SkillResult.SUCCESS
+            ctx["result_message"] = f"GRASP_SUCCESS: Cube grasped ({detail})"
+            return NodeResult.ok(ctx["result_message"])
         if clear_empty:
-            self._feedback("First grasp was empty; retrying close once")
-            verified_retry, clear_empty_retry, retry_detail = self._retry_empty_grasp_once(
-                x=x,
-                y=y,
-                grasp_z=grasp_z,
-                close_strength=close_strength,
-                target_detection=detection,
-                target_pose=target_pose,
-            )
-            combined_detail = f"{detail}; retry={retry_detail}"
-            if verified_retry:
-                return f"GRASP_SUCCESS: Cube grasped after retry ({combined_detail})", SkillResult.SUCCESS
-            if not clear_empty_retry and not strict_verification:
-                return f"GRASP_SUCCESS_UNCERTAIN: Retry completed; verification is uncertain ({combined_detail})", SkillResult.SUCCESS
-            return f"GRASP_EMPTY: Cube was not grasped ({detail})", SkillResult.FAILURE
-        if strict_verification:
-            self._feedback("Grasp verification uncertain; taking a second look instead of aborting")
-            verified_again, clear_empty_again, detail_again = self._verify_grasp(
-                close_strength=close_strength,
-                target_detection=detection,
-            )
-            self._save_debug_snapshot("verify_grasp_second_look", target_detection=detection, target_pose=target_pose)
-            combined_detail = f"{detail}; second_look={detail_again}"
-            if verified_again:
-                return f"GRASP_SUCCESS: Cube grasped ({combined_detail})", SkillResult.SUCCESS
-            if clear_empty_again:
-                return f"GRASP_EMPTY: Cube was not grasped ({combined_detail})", SkillResult.FAILURE
-            return (
-                f"GRASP_SUCCESS_UNCERTAIN: Grasp motion completed; verification is uncertain, not clearly empty ({combined_detail})",
-                SkillResult.SUCCESS,
-            )
-        return f"GRASP_SUCCESS_UNCERTAIN: Grasp motion completed, but verification is uncertain ({detail})", SkillResult.SUCCESS
+            # Signal to _bta_verify_retry that a retry is needed
+            ctx["verify_clear_empty"] = True
+            ctx["verify_detail"] = detail
+            return NodeResult.fail(f"clear empty: {detail}")
+        # Uncertain — second look if strict, otherwise accept
+        if strict:
+            self._feedback("Grasp uncertain; taking a second look")
+            verified2, empty2, detail2 = self._verify_grasp(close_strength=cs, target_detection=detection)
+            self._save_debug_snapshot("verify_grasp_second_look", target_detection=detection, target_pose=ctx["target_pose"])
+            combined = f"{detail}; second_look={detail2}"
+            if verified2:
+                ctx["result_message"] = f"GRASP_SUCCESS: Cube grasped ({combined})"
+                return NodeResult.ok(ctx["result_message"])
+            if empty2:
+                ctx["result_message"] = f"GRASP_EMPTY: Cube was not grasped ({combined})"
+                return NodeResult.fail(ctx["result_message"])
+            ctx["result_message"] = f"GRASP_SUCCESS_UNCERTAIN: verification uncertain ({combined})"
+            return NodeResult.ok(ctx["result_message"])
+        ctx["result_message"] = f"GRASP_SUCCESS_UNCERTAIN: motion completed, verification uncertain ({detail})"
+        return NodeResult.ok(ctx["result_message"])
+
+    def _bta_verify_retry(self, ctx: dict) -> NodeResult:
+        """Only runs when _bta_verify_primary determined the gripper was clearly empty."""
+        x, y, grasp_z = ctx["x"], ctx["y"], ctx["grasp_z"]
+        cs = ctx["close_strength"]
+        detection = ctx["detection"]
+        strict = ctx["strict_verification"]
+        first_detail = ctx.get("verify_detail", "")
+        self._feedback("First grasp was empty; retrying close once")
+        verified, clear_empty, retry_detail = self._retry_empty_grasp_once(
+            x=x, y=y, grasp_z=grasp_z, close_strength=cs,
+            target_detection=detection, target_pose=ctx["target_pose"],
+        )
+        combined = f"{first_detail}; retry={retry_detail}"
+        if verified:
+            ctx["result_message"] = f"GRASP_SUCCESS: Cube grasped after retry ({combined})"
+            return NodeResult.ok(ctx["result_message"])
+        if not clear_empty and not strict:
+            ctx["result_message"] = f"GRASP_SUCCESS_UNCERTAIN: Retry completed; uncertain ({combined})"
+            return NodeResult.ok(ctx["result_message"])
+        ctx["result_message"] = f"GRASP_EMPTY: Cube was not grasped ({combined})"
+        return NodeResult.fail(ctx["result_message"])
 
     def _retry_empty_grasp_once(
         self,
